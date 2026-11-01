@@ -51,6 +51,21 @@ impl Repo {
         }
     }
 
+    /// The checkout the project's one code index is built from: the main
+    /// worktree. A linked worktree (a helper agent's branch) reads that index
+    /// and re-anchors spans in its own files, but never writes it: ten
+    /// worktrees each indexing their own branch into one table left `links`
+    /// answering for whichever synced last. Falls back to `root` when the
+    /// main checkout is gone.
+    pub fn code_root(&self) -> &Path {
+        if self.main.join(".git").is_dir() { &self.main } else { &self.root }
+    }
+
+    /// True in a linked worktree (`git worktree add`, Claude's agent worktrees).
+    pub fn is_linked(&self) -> bool {
+        self.root != self.main
+    }
+
     /// The string the project id is hashed from.
     pub fn identity(&self) -> String {
         match &self.remote {

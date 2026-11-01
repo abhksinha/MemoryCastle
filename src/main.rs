@@ -610,7 +610,8 @@ fn run(cli: Cli) -> Result<()> {
             let span_query = std::iter::once(query.as_str()).chain(also.iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
             let read_spans = match (ctx.project.clone(), ctx.repo.as_ref().map(|r| r.root.clone())) {
                 (Some(p), Some(r)) => {
-                    memorycastle::code::refresh(&mut ctx.conn, p.id, &r)?;
+                    let cr = ctx.repo.as_ref().map(|r| r.code_root().to_path_buf()).unwrap_or_else(|| r.clone());
+                    memorycastle::code::refresh(&mut ctx.conn, p.id, &cr)?;
                     memorycastle::spans::ranked(&ctx.conn, p.id, Some(&r), &span_query, &hits, &ex.learned_spans)?
                 }
                 _ => Vec::new(),
@@ -867,7 +868,8 @@ fn run(cli: Cli) -> Result<()> {
                 println!("  [{verb}] memorycastle/journal/ created");
             }
             if !dry_run {
-                memorycastle::code::refresh(&mut ctx.conn, p.id, &repo)?;
+                let cr = ctx.repo.as_ref().map(|r| r.code_root().to_path_buf()).unwrap_or_else(|| repo.clone());
+                memorycastle::code::refresh(&mut ctx.conn, p.id, &cr)?;
                 let (files, defs): (i64, i64) = ctx.conn.query_row(
                     "SELECT (SELECT count(*) FROM code_files WHERE project_id = ?1), (SELECT count(*) FROM code_defs WHERE project_id = ?1)",
                     [p.id],
@@ -1221,7 +1223,8 @@ fn run(cli: Cli) -> Result<()> {
                 // A repo that keeps a journal gets a code index even when
                 // nobody ran `graph --code`: `links` answers from it.
                 if memorycastle::code::has_index(&ctx.conn, pid)? || root.join("memorycastle/journal").is_dir() {
-                    let st = memorycastle::code::index(&mut ctx.conn, pid, &root)?;
+                    let cr = ctx.repo.as_ref().map(|r| r.code_root().to_path_buf()).unwrap_or_else(|| root.clone());
+                    let st = memorycastle::code::index(&mut ctx.conn, pid, &cr)?;
                     if st.files_indexed + st.files_removed > 0 {
                         parts.push(format!("code index: {} file{} changed", st.files_indexed + st.files_removed, if st.files_indexed + st.files_removed == 1 { "" } else { "s" }));
                     }
@@ -1355,7 +1358,7 @@ fn run(cli: Cli) -> Result<()> {
                 // A file the code index has not seen (a Write that created
                 // it): index it now, so `links` finds its definitions.
                 if memorycastle::code::paths_ending_with(&ctx.conn, p.id, &rel)?.iter().all(|f| f != &rel) {
-                    memorycastle::code::refresh(&mut ctx.conn, p.id, &repo.root)?;
+                    memorycastle::code::refresh(&mut ctx.conn, p.id, repo.code_root())?;
                 }
             }
         }
@@ -1678,8 +1681,8 @@ fn run(cli: Cli) -> Result<()> {
             let mut at_line = String::new();
             if let (Some(line), true) = (at, target.contains('/') || target.contains('.')) {
                 let root = ctx.repo.as_ref().map(|r| r.root.clone());
-                if let Some(r) = &root {
-                    memorycastle::code::refresh(&mut ctx.conn, pid, r)?;
+                if let Some(r) = ctx.repo.as_ref().map(|r| r.code_root().to_path_buf()) {
+                    memorycastle::code::refresh(&mut ctx.conn, pid, &r)?;
                 }
                 if let Some(d) = memorycastle::code::def_enclosing(&ctx.conn, pid, &target, line)? {
                     let width = d.end.saturating_sub(d.line) + 1;
@@ -1727,7 +1730,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
             graph::ensure_links(&mut ctx.conn, pid)?;
-            if let Some(r) = ctx.repo.as_ref().map(|r| r.root.clone()) {
+            if let Some(r) = ctx.repo.as_ref().map(|r| r.code_root().to_path_buf()) {
                 memorycastle::code::refresh(&mut ctx.conn, pid, &r)?;
             }
             let kind = if target.ends_with(".md") && target.contains('/') { graph::Kind::Note } else if memorycastle::code::is_file_target(&ctx.conn, pid, &target)? { graph::Kind::File } else { graph::Kind::Symbol };
@@ -2183,7 +2186,8 @@ fn run(cli: Cli) -> Result<()> {
             let root = ctx.repo.as_ref().map(|r| r.root.clone());
             let code_stats = if code {
                 let r = root.clone().ok_or("--code needs a git checkout")?;
-                let st = memorycastle::code::index(&mut ctx.conn, pid, &r)?;
+                let cr = ctx.repo.as_ref().map(|r| r.code_root().to_path_buf()).unwrap_or_else(|| r.clone());
+                let st = memorycastle::code::index(&mut ctx.conn, pid, &cr)?;
                 if !cli.json {
                     println!("code index: {} files seen, {} indexed, {} unchanged, {} removed; {} definitions, {} imports, {} mentions in {:.0} ms", st.files_seen, st.files_indexed, st.files_unchanged, st.files_removed, st.defs, st.imports, st.mentions, st.ms);
                 }

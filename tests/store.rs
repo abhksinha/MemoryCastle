@@ -196,6 +196,12 @@ fn worktree_resolves_to_main_repo() {
     assert_eq!(r.root, wt);
     assert_eq!(r.remote.as_deref(), Some("github.com/me/x"));
     assert_eq!(std::fs::canonicalize(&r.main).unwrap(), std::fs::canonicalize(&main).unwrap());
+    // A linked worktree reads and writes the main checkout's code index.
+    assert!(r.is_linked());
+    assert_eq!(std::fs::canonicalize(r.code_root()).unwrap(), std::fs::canonicalize(&main).unwrap());
+    let m = Repo::discover(&main).unwrap();
+    assert!(!m.is_linked());
+    assert_eq!(m.code_root(), main.as_path());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
