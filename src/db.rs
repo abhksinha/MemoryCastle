@@ -8,7 +8,7 @@ use crate::{sys, Result};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: i64 = 32;
+pub const SCHEMA_VERSION: i64 = 33;
 
 pub fn db_path() -> PathBuf {
     sys::data_dir().join("memory.db")
@@ -559,6 +559,17 @@ fn migrate_from(conn: &Connection, version: i64) -> Result<()> {
         if !has {
             conn.execute_batch("ALTER TABLE searches ADD COLUMN policy TEXT NOT NULL DEFAULT '';")?;
         }
+    }
+    if version < 33 {
+        // v33: reads by path, for `store::observed`'s per-edit "read before
+        // it?" lookup (edits x reads scans hung `status` at 125k edits), and
+        // one edit row per (file, mtime, session): `changed` had recorded a
+        // checkout's ~1,100 dirty files on every command when a worktree
+        // subagent sharing the session overwrote its state.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS reads_path ON reads(project_id, path, at);
+             DELETE FROM edits WHERE rowid NOT IN (SELECT min(rowid) FROM edits GROUP BY project_id, path, at, coalesce(session, ''));",
+        )?;
     }
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())

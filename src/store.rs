@@ -1110,8 +1110,12 @@ pub fn record_edit_at(conn: &Connection, project_id: i64, root: &Path, path: &st
     let range = size * crate::limits::RANGE_READ_LINES.min(lines) as i64 / lines as i64;
     let whole = if lines <= crate::limits::WHOLE_READ_LINES { size } else { (size * crate::limits::WHOLE_READ_LINES as i64 / lines as i64 + range).min(size) };
     let session = current_session(conn, project_id)?;
+    // The same file at the same mtime in the same session is one edit, however
+    // many hooks report it.
     conn.execute(
-        "INSERT INTO edits(at, project_id, path, whole, range_bytes, session) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO edits(at, project_id, path, whole, range_bytes, session)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6
+         WHERE NOT EXISTS (SELECT 1 FROM edits WHERE project_id = ?2 AND at = ?1 AND path = ?3 AND coalesce(session, '') = coalesce(?6, ''))",
         params![at, project_id, path, whole, range, session],
     )?;
     Ok(())

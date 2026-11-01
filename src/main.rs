@@ -1255,7 +1255,11 @@ fn run(cli: Cli) -> Result<()> {
                 now.push((rel, mtime));
             }
             let sid = store::current_session(&ctx.conn, p.id)?.unwrap_or_else(|| "none".to_string());
-            let key = format!("bashfiles:{sid}");
+            // Per checkout: a subagent in a linked worktree shares the
+            // session id, and one key for both made each side's dirty files
+            // look new to the other (one session recorded 118 copies of a
+            // 1,100-file checkout).
+            let key = format!("bashfiles:{sid}:{}", repo.root.display());
             let before: std::collections::HashMap<String, i64> = memorycastle::db::meta_get(&ctx.conn, &key)?
                 .unwrap_or_default()
                 .lines()
