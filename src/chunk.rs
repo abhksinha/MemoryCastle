@@ -42,12 +42,180 @@ fn header(content: &str) -> impl Iterator<Item = &str> {
     content.lines().take(20).take_while(|l| !l.starts_with("## "))
 }
 
+/// Valid lifecycle statuses for a note, ordered by canonical name.
+pub const LIFECYCLE_STATUSES: &[&str] = &[
+    "proposed",
+    "accepted",
+    "implemented",
+    "verified",
+    "rejected",
+    "abandoned",
+    "superseded",
+];
+
+/// Optional YAML frontmatter parsed from a leading `---` ... `---` block.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Frontmatter {
+    pub id: Option<String>,
+    pub updated_at: Option<String>,
+    pub status: Option<String>,
+    pub scope: Option<String>,
+    pub symbols: Vec<String>,
+    pub invariant: Option<String>,
+    pub tests: Vec<String>,
+    pub evidence: Vec<String>,
+    pub refines: Vec<String>,
+    pub supersedes: Vec<String>,
+    pub depends_on: Vec<String>,
+    pub contradicts: Vec<String>,
+}
+
+impl Frontmatter {
+    pub fn is_empty(&self) -> bool {
+        self.id.is_none()
+            && self.updated_at.is_none()
+            && self.status.is_none()
+            && self.scope.is_none()
+            && self.symbols.is_empty()
+            && self.invariant.is_none()
+            && self.tests.is_empty()
+            && self.evidence.is_empty()
+            && self.refines.is_empty()
+            && self.supersedes.is_empty()
+            && self.depends_on.is_empty()
+            && self.contradicts.is_empty()
+    }
+}
+
+/// Normalize a status string to a known lifecycle status.
+pub fn normalize_status(s: &str) -> Option<String> {
+    let lower = s.trim().to_ascii_lowercase();
+    LIFECYCLE_STATUSES.iter().find(|&&v| v == lower).map(|v| (*v).to_string())
+}
+
+/// Rank a note's lifecycle status for ordering within scope (lower sorts first).
+/// Verified/implemented/accepted active decisions come before proposed, which
+/// comes before rejected/abandoned/superseded. Unknown/empty defaults to 2
+/// (neutral active note, preserving backwards compatibility with legacy notes).
+pub fn status_rank(status: &str, superseded_by: Option<&str>) -> u8 {
+    if superseded_by.is_some() {
+        return 6;
+    }
+    match status.trim().to_ascii_lowercase().as_str() {
+        "verified" => 0,
+        "implemented" => 1,
+        "accepted" => 2,
+        "" => 2,
+        "proposed" => 3,
+        "rejected" => 4,
+        "abandoned" => 5,
+        "superseded" => 6,
+        _ => 2,
+    }
+}
+
+/// Split off a leading YAML frontmatter block (`---\n...\n---\n`).
+/// Returns `(frontmatter_lines, body_without_frontmatter, skipped_line_count)`.
+pub fn strip_frontmatter(content: &str) -> (Option<&str>, &str, u32) {
+    let mut lines = content.split_inclusive('\n');
+    let Some(first) = lines.next() else { return (None, content, 0) };
+    if first.trim_end_matches(['\r', '\n']).trim() != "---" {
+        return (None, content, 0);
+    }
+    let start = first.len();
+    let mut pos = start;
+    let mut count = 1u32;
+    for line in lines {
+        count += 1;
+        let trimmed = line.trim_end_matches(['\r', '\n']).trim();
+        if trimmed == "---" || trimmed == "..." {
+            let fm = &content[start..pos];
+            let body = &content[pos + line.len()..];
+            return (Some(fm), body, count);
+        }
+        pos += line.len();
+    }
+    (None, content, 0)
+}
+
+fn parse_yaml_scalar(raw: &str) -> String {
+    let s = raw.trim();
+    if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
+        || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
+    {
+        s[1..s.len() - 1].trim().to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn parse_yaml_list(raw: &str) -> Vec<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let inner = if let Some(rest) = s.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
+        rest
+    } else {
+        s
+    };
+    inner
+        .split(',')
+        .map(parse_yaml_scalar)
+        .filter(|x| !x.is_empty())
+        .collect()
+}
+
+/// Parse optional structured YAML frontmatter from a note.
+pub fn frontmatter(content: &str) -> Frontmatter {
+    let (Some(raw), _, _) = strip_frontmatter(content) else {
+        return Frontmatter::default();
+    };
+    let mut fm = Frontmatter::default();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, val)) = trimmed.split_once(':') else { continue };
+        let key = key.trim().to_ascii_lowercase();
+        let val = val.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "id" => fm.id = Some(parse_yaml_scalar(val)),
+            "updated_at" | "updated" => fm.updated_at = Some(parse_yaml_scalar(val)),
+            "status" => fm.status = normalize_status(val).or_else(|| Some(parse_yaml_scalar(val).to_ascii_lowercase())),
+            "scope" => fm.scope = Some(parse_yaml_scalar(val)),
+            "symbols" => fm.symbols = parse_yaml_list(val),
+            "invariant" => fm.invariant = Some(parse_yaml_scalar(val)),
+            "tests" => fm.tests = parse_yaml_list(val),
+            "evidence" => fm.evidence = parse_yaml_list(val),
+            "refines" => fm.refines = parse_yaml_list(val),
+            "supersedes" => fm.supersedes = parse_yaml_list(val),
+            "depends_on" => fm.depends_on = parse_yaml_list(val),
+            "contradicts" => fm.contradicts = parse_yaml_list(val),
+            _ => {}
+        }
+    }
+    fm
+}
+
 /// The path this note declares it replaces: a header line such as
 /// `Supersedes: journal/2026-10-01-x.md` or "This note supersedes
 /// journal/2026-10-01-x.md." The newer note knows the past; the old note is
 /// never edited.
 pub fn supersedes(content: &str) -> Option<String> {
-    for line in header(content) {
+    let fm = frontmatter(content);
+    if let Some(first) = fm.supersedes.first() {
+        let target = first.trim_matches(|c| c == '`' || c == '.' || c == ',' || c == '"');
+        if !target.is_empty() {
+            return Some(target.to_string());
+        }
+    }
+    let (_, body, _) = strip_frontmatter(content);
+    for line in header(body) {
         let l = line.trim();
         let lower = l.to_ascii_lowercase();
         let Some(i) = lower.find("supersedes") else { continue };
@@ -78,13 +246,22 @@ pub fn author(content: &str) -> Option<String> {
     None
 }
 
-/// The header's `Date:` value (`Author: x | Date: 2026-10-18`) as a timestamp.
+/// The header's `Date:` value (`Author: x | Date: 2026-10-18`) as a timestamp,
+/// falling back to YAML frontmatter `updated_at`.
 pub fn dated(content: &str) -> Option<i64> {
-    for line in header(content) {
+    let (_, body, _) = strip_frontmatter(content);
+    for line in header(body) {
         let l = line.trim();
         let Some(i) = l.find("Date:") else { continue };
         let v = l[i + 5..].split('|').next().unwrap_or("").trim();
         if let Some(ts) = crate::render::parse_date(v) {
+            return Some(ts);
+        }
+    }
+    let fm = frontmatter(content);
+    if let Some(u) = fm.updated_at {
+        let date_part = u.get(..10).unwrap_or(&u);
+        if let Some(ts) = crate::render::parse_date(date_part) {
             return Some(ts);
         }
     }
@@ -97,12 +274,14 @@ pub fn has_files_line(content: &str) -> bool {
 }
 
 /// Splits `content` into chunks. Headings inside fenced code are ignored.
+/// Optional leading YAML frontmatter is skipped while preserving 1-based line numbers.
 pub fn split(content: &str) -> Vec<Chunk> {
+    let (_, body_content, fm_lines) = strip_frontmatter(content);
     let mut out = Vec::new();
     // (level, text) for the open headings, deepest last.
     let mut stack: Vec<(u8, String)> = Vec::new();
     let mut section = String::new();
-    let mut section_line = 1u32;
+    let mut section_line = 1u32 + fm_lines;
     let mut in_fence = false;
 
     let flush = |stack: &[(u8, String)], section: &mut String, section_line: u32, out: &mut Vec<Chunk>| {
@@ -134,7 +313,7 @@ pub fn split(content: &str) -> Vec<Chunk> {
         section.clear();
     };
 
-    for (i, line) in content.lines().enumerate() {
+    for (i, line) in body_content.lines().enumerate() {
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             in_fence = !in_fence;
@@ -146,7 +325,7 @@ pub fn split(content: &str) -> Vec<Chunk> {
                     stack.pop();
                 }
                 stack.push((level, text));
-                section_line = i as u32 + 2;
+                section_line = fm_lines + i as u32 + 2;
                 continue;
             }
         }
@@ -396,26 +575,45 @@ pub fn section<'a>(content: &'a str, name: &str) -> Option<&'a str> {
 /// Headings inside fenced code are not sections.
 pub fn sections(content: &str) -> Vec<(String, u32, String)> {
     let mut out: Vec<(String, u32, String)> = Vec::new();
-    let mut in_code = false;
+    let mut fence: Option<char> = None;
     let mut cur: Option<(String, u32, usize)> = None;
     for (off, line) in line_offsets(content) {
-        if line.starts_with("```") {
-            in_code = !in_code;
+        let trimmed = line.trim_start();
+        if let Some(ch) = fence_marker(trimmed) {
+            match fence {
+                None => fence = Some(ch),
+                Some(open) if open == ch => fence = None,
+                Some(_) => {}
+            }
             continue;
         }
-        if in_code || !line.starts_with("## ") {
+        if fence.is_some() || !trimmed.starts_with("## ") {
             continue;
         }
         if let Some((name, at, start)) = cur.take() {
             out.push((name, at, content[start..off].trim().to_string()));
         }
         let at = content[..off].matches('\n').count() as u32 + 1;
-        cur = Some((line[3..].trim().to_string(), at, off + line.len() + 1));
+        cur = Some((trimmed[3..].trim().to_string(), at, off + line.len() + 1));
     }
     if let Some((name, at, start)) = cur {
         out.push((name, at, content[start.min(content.len())..].trim().to_string()));
     }
     out
+}
+
+/// Returns the opening/closing fence character (`` ` `` or `~`) for a
+/// Markdown code fence line of at least 3 repeated markers.
+pub(crate) fn fence_marker(trimmed: &str) -> Option<char> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    if trimmed.bytes().take_while(|&b| b == first as u8).count() >= 3 {
+        Some(first)
+    } else {
+        None
+    }
 }
 
 fn line_offsets(s: &str) -> impl Iterator<Item = (usize, &str)> {

@@ -6,10 +6,10 @@
 <title>memorycastle: Git for AI coding agents, remembers why and cuts API costs</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="icon" type="image/svg+xml" href="logo/mark.svg">
-<meta name="description" content="Git for AI coding agents: Git remembers what changed, memorycastle remembers why. Persistent memory that cuts API costs: 48% lower on Claude Fable, 28% on Opus, 25% on Sonnet, half the turns, every answer right. One 6 MB binary, no LLM, no API key.">
-<meta name="keywords" content="AI coding agent memory, reduce LLM API costs, Claude Code memory, persistent memory, lower token usage, Codex, Cursor, Gemini CLI, MCP">
-<meta property="og:title" content="memorycastle: Git for AI coding agents, remembers why and cuts API costs">
-<meta property="og:description" content="Git for AI coding agents: Git remembers what changed, memorycastle remembers why. Persistent memory that cuts API costs: 48% lower on Claude Fable, 28% on Opus, 25% on Sonnet, half the turns, every answer right. One 6 MB binary, no LLM, no API key.">
+<meta name="description" content="Git for AI coding agents: Git remembers what changed, memorycastle 2.0.0 remembers why. Pure-Rust persistent memory: 7.6 MB binary, 20 ms meaning search, 50 MB peak RSS, streaming AST indexer, no LLM, no ONNX, no API key.">
+<meta name="keywords" content="AI coding agent memory, reduce LLM API costs, Claude Code memory, persistent memory, lower token usage, Codex, Cursor, Gemini CLI, MCP, AST indexer, pure Rust">
+<meta property="og:title" content="memorycastle 2.0.0: Git for AI coding agents, remembers why and cuts API costs">
+<meta property="og:description" content="Git for AI coding agents: Git remembers what changed, memorycastle 2.0.0 remembers why. Pure-Rust persistent memory: 7.6 MB binary, 20 ms meaning search, 50 MB peak RSS, streaming AST indexer, no LLM, no ONNX, no API key.">
 <meta property="og:type" content="website">
 <meta name="twitter:card" content="summary">
 <style>
@@ -192,6 +192,7 @@ footer .wrap { display: flex; flex-wrap: wrap; gap: 8px 24px; }
   <div class="wrap">
     <a class="name" href="#top">memorycastle</a>
     <div class="links">
+      <a href="#v2">New in 2.0.0</a>
       <a href="#savings">Save on API costs</a>
       <a href="#benchmark">Benchmark</a>
       <a href="#how">How it works</a>
@@ -211,10 +212,10 @@ footer .wrap { display: flex; flex-wrap: wrap; gap: 8px 24px; }
 
 <header class="intro" id="top">
   <div class="wrap">
-    <p class="eyebrow">Git for AI agents · Open source · Apache-2.0 / MIT · macOS and Linux</p>
+    <p class="eyebrow">Version 2.0.0 · Git for AI agents · Open source · Apache-2.0 / MIT · macOS and Linux</p>
     <h1>Git remembers what changed. memorycastle remembers why.</h1>
     <p class="lede" style="margin-bottom:12px">Not version control: the project's history of decisions. Every agent and every session adds what it decided, rejected and measured, so the next one steers the way the last one was going instead of rediscovering it. Like Git, it is worth more the longer a project runs.</p>
-    <p class="lede">One <strong>6 MB Rust binary</strong>, one SQLite file, <strong>no LLM, no key, no server</strong>. Claude Code, Codex, Gemini CLI, Cursor and the rest forget everything between sessions. memorycastle keeps, per repository, what was decided, what was rejected, what was measured, and the exact lines of code it lives in. On five questions about the rushtex repository, every answer was right with and without it, and with memorycastle the same answers cost <strong>48% less</strong> on Fable, <strong>28%</strong> on Opus and <strong>25%</strong> on Sonnet, in half the turns.</p>
+    <p class="lede">One <strong>7.6 MB pure-Rust binary</strong>, one SQLite file, <strong>no LLM, no ONNX, no daemon, no API key</strong>. Version 2.0.0 replaces the transformer daemon with mmap'd 512d static embeddings + late-interaction MaxSim and ships a streaming pure-Rust AST code indexer for Rust, JS/TS/TSX and Python. Meaning search runs in <strong>~20 ms</strong> at <strong>~50 MB peak RSS</strong>, beating EmbeddingGemma 2 on unseen December paraphrases (<strong>0.675 vs 0.625 MRR</strong>) at 4.5&times; lower latency and 5.5&times; less memory.</p>
     <div class="figures">
       <div class="fig"><b>48%</b><span>lower API cost on Claude Fable 5.1, every answer right</span></div>
       <div class="fig"><b>28%</b><span>lower on Opus 5.5</span></div>
@@ -223,11 +224,11 @@ footer .wrap { display: flex; flex-wrap: wrap; gap: 8px 24px; }
       <div class="fig"><b>$292</b><span>saved per 1,000 questions on Fable</span></div>
     </div>
     <div class="figures">
-      <div class="fig"><b>6 MB</b><span>one binary, one SQLite file</span></div>
-      <div class="fig"><b>0</b><span>tokens to index a note: no LLM, no API key</span></div>
-      <div class="fig"><b>~550</b><span>tokens of fixed context per session</span></div>
-      <div class="fig"><b>&lt;1 ms</b><span>keyword search, local</span></div>
-      <div class="fig"><b>7</b><span>agents: Claude Code, Codex, Gemini CLI, Cursor and more</span></div>
+      <div class="fig"><b>7.6 MB</b><span>pure-Rust binary, zero ONNX, zero daemon</span></div>
+      <div class="fig"><b>~20 ms</b><span>meaning search p50 (4.5&times; faster than Gemma 2)</span></div>
+      <div class="fig"><b>~50 MB</b><span>peak search RSS (5.5&times; lower than Gemma 2)</span></div>
+      <div class="fig"><b>0.761</b><span>October 4-suite MRR (0.910 on Gold-100)</span></div>
+      <div class="fig"><b>39.7 MiB</b><span>streaming AST peak RSS on 1,034-file AbhiGram</span></div>
     </div>
     <p class="small muted" style="margin-top:14px">How the saving happens is under <a href="#savings">Save on API costs</a>; the run behind it under <a href="#benchmark">the benchmark</a>.</p>
 <pre style="margin-top:18px">curl -fsSL https://raw.githubusercontent.com/abhksinha/MemoryCastle/main/scripts/get.sh | sh
@@ -235,6 +236,52 @@ memcastle install</pre>
     <p class="muted" style="margin:0">Two lines. The second finds every agent on the machine and wires it. Restart the agents.</p>
   </div>
 </header>
+
+<section id="v2">
+  <div class="wrap">
+    <h2>What&rsquo;s new in 2.0.0</h2>
+    <p class="sub">A complete pure-Rust retrieval and indexing engine. Zero ONNX Runtime, zero background daemon, faster meaning search, dramatically lower memory, and streaming syntax-tree indexing enabled by default.</p>
+
+    <dl class="spec">
+      <dt>Pure-Rust meaning search</dt>
+      <dd>Replaces the 348 MB EmbeddingGemma 2 daemon with mmap'd <code>minishlab/potion-retrieval-32M</code> (<code>512d i8</code>, 31 MB on disk, <code>space_id = 16</code>), cache-optimized IDF-weighted MaxSim, bilinear bigrams, LOSO-CV fusion, and a calibrated <code>0.42</code> joint confidence gate with exact-coverage and OOV-entity safeguards. Only <code>libiconv</code> and <code>libSystem</code> are dynamically linked.</dd>
+      <dt>Pre-MaxSim verified file recovery (P4)</dt>
+      <dd>Enabled by default (<code>K = 12</code>; disable with <code>MEMORYCASTLE_PRE_GRAPH_EXPAND=0</code>). Recovers active, non-superseded same-project notes sharing a rare verified <code>code_files</code> link from top-8 seeds before MaxSim truncation using a scoped SQLite CTE (+1.1 ms), lifting October MRR <code>0.7543 &rarr; 0.7612</code> with zero extra absent errors.</dd>
+      <dt>Streaming AST code indexer (v28)</dt>
+      <dd>Pure-Rust parsers enabled by default (<code>MEMORYCASTLE_CODE_PARSER=auto|scanner|ast-strict</code>): <code>ra_ap_syntax 0.0.273</code> (Rust, including enum variants and owner links), <code>oxc_parser 0.75.1</code> (JS/JSX/TS/TSX/MJS), and <code>rustpython-parser 0.4.0</code> (Python/<code>.pyi</code>). Streams one file at a time with disk-backed SQLite temp staging (<code>temp_store = FILE</code>), cutting AbhiGram peak RSS by <strong>54.6%</strong>. Past repos migrate automatically on first code-aware command.</dd>
+      <dt>Typed relationships &amp; evidence verifier</dt>
+      <dd>Read-only <code>typed_relations</code> extracts directional <code>NEW &rarr; supersedes &rarr; OLD</code>, verified <code>implemented_by</code> / <code>tested_by</code> / <code>references</code> (eliminating 9,261 unverified/superseded edges), <code>fixes</code>, <code>rejects</code>, and active <code>configures</code> (never leaking rejected configs). Optional flags (<code>MEMORYCASTLE_GRAPH_RANK</code>, <code>MEMORYCASTLE_EVIDENCE</code>, <code>MEMORYCASTLE_CALL_EDGE_RANK</code>) remain <code>off</code> by default.</dd>
+    </dl>
+
+    <h3 style="margin-top:26px">Retrieval benchmarks: 2.0.0 vs EmbeddingGemma 2</h3>
+    <div class="table">
+      <table>
+        <thead><tr><th>Configuration</th><th>OCT MRR</th><th>Blind</th><th>Dev (unseen)</th><th>Gold-100</th><th>OCT Abs</th><th>p50 latency</th><th>Peak RSS</th></tr></thead>
+        <tbody>
+          <tr><td>EmbeddingGemma 2 (ONNX daemon)</td><td>&mdash;</td><td>&mdash;</td><td>0.625 (2/8)</td><td>&mdash;</td><td>&mdash;</td><td>89.9 ms</td><td>289.5 MB</td></tr>
+          <tr><td>2.0.0 baseline (K=0, no P4)</td><td>0.7543</td><td>0.557</td><td>0.674 (2/8)</td><td>0.910 (7/24)</td><td>10/44</td><td class="x">19.1 ms</td><td class="x">49.6 MB</td></tr>
+          <tr class="key"><td>2.0.0 default (P4 K=12)</td><td class="x">0.7612</td><td class="x">0.564</td><td class="x">0.675 (2/8)</td><td class="x">0.910 (7/24)</td><td>10/44</td><td class="x">20.5 ms</td><td class="x">50.2 MB</td></tr>
+          <tr><td>2.0.0 + opt-in GRAPH + SOFT</td><td class="x">0.7627</td><td class="x">0.570</td><td class="x">0.675 (2/8)</td><td class="x">0.910 (7/24)</td><td>10/44</td><td class="x">20.2 ms</td><td class="x">50.6 MB</td></tr>
+        </tbody>
+      </table>
+      <p class="small muted">Measured on Apple M5 over an isolated snapshot of <code>bench-memory.db</code> (1,056 active notes, 13,072 chunks, <code>gold-sealed-2026-12.json</code> unopened). Every unsealed suite stayed equal or improved with zero extra absent false positives.</p>
+    </div>
+
+    <h3 style="margin-top:26px">Streaming AST indexing speed &amp; peak RSS (v28 vs scanner)</h3>
+    <div class="table">
+      <table>
+        <thead><tr><th>Repository</th><th>Files</th><th>Scanner time</th><th>AST time</th><th>AST RSS (buffered &rarr; streaming)</th><th>Fallbacks</th></tr></thead>
+        <tbody>
+          <tr><td>AbhiGram (Rust/TS/JS/Py/Kt)</td><td>1,034</td><td>2,496.8 ms</td><td class="x">2,284.9 ms (&minus;8.5%)</td><td class="x">87.5 &rarr; 39.7 MiB (&minus;54.6%)</td><td>0</td></tr>
+          <tr><td>rushtex (Rust/Py)</td><td>155</td><td>845.1 ms</td><td class="x">775.3 ms (&minus;8.3%)</td><td>&mdash;</td><td>0</td></tr>
+          <tr><td>memorycastle (Rust/Py)</td><td>112</td><td>257.1 ms</td><td class="x">235.2 ms (&minus;8.5%)</td><td class="x">38.6 &rarr; 36.0 MiB (&minus;6.7%)</td><td>0</td></tr>
+          <tr><td>explainer-skill (TS/JS/Rust)</td><td>63</td><td>117.5 ms</td><td class="x">20.9 ms (5.6&times; faster)</td><td>&mdash;</td><td>0</td></tr>
+        </tbody>
+      </table>
+      <p class="small muted">Peak RSS measured with macOS <code>/usr/bin/time -l</code>. Across 1,252 real-world files there were 0 parser fallbacks and 0 recovered errors. Peak RSS stays nearly flat with repository size: 9&times; more files in AbhiGram added only +3.7 MiB over memorycastle.</p>
+    </div>
+  </div>
+</section>
 
 <section id="savings" class="alt">
   <div class="wrap">
@@ -254,8 +301,8 @@ memcastle install</pre>
       <dd>The costliest tokens are the ones spent rebuilding something the project already tried and rejected. The memory puts that rejection in front of the agent before it starts.</dd>
       <dt>Half the turns</dt>
       <dd>In the benchmark the agents needed half as many turns on every model: 45 to 21 on Fable, 30 to 15 on Opus, 21 to 12 on Sonnet. Fewer turns means fewer times the context is billed.</dd>
-      <dt>No LLM of its own, no API key</dt>
-      <dd>Indexing and search run locally in a 6 MB binary with a small embedding model on the CPU. Saving a note costs 0 tokens; the only cost to the agent is about 550 tokens of fixed context per session.</dd>
+      <dt>No LLM of its own, no ONNX, no API key</dt>
+      <dd>Indexing and search run locally in a 7.6 MB pure-Rust binary with mmap'd 512d static embeddings on the CPU. Saving a note costs 0 tokens; the only cost to the agent is about 550 tokens of fixed context per session.</dd>
     </dl>
 
     <h3 style="margin-top:26px">What it means in dollars</h3>
@@ -361,7 +408,7 @@ memorycastle/journal/2026-10-22-rejected-approach-tripwire.md  An edit that brin
       <dt>1. The agent writes a note</dt>
       <dd>At the end of a task that changed a decision: Context, Decision, Rejected, Measured, in <code>memorycastle/journal/</code>, committed with the code. Written in the session that did the work, with the numbers still in hand.</dd>
       <dt>2. The store indexes it</dt>
-      <dd>Split by heading, indexed for keywords with SQLite FTS5, embedded with a local EmbeddingGemma 2 model, int8, on the CPU. No API key, no network after the first download.</dd>
+      <dd>Split by heading, indexed for keywords with SQLite FTS5, embedded locally with mmap'd <code>minishlab/potion-retrieval-32M</code> (512d, int8) in pure Rust. No ONNX, no daemon, no API key, no network after setup.</dd>
       <dt>3. A question gets a paragraph and a line range</dt>
       <dd>Keyword and meaning results are fused, judged for confidence, and reranked by what the note declares it is about. Each hit names the lines of the note that matched, each part with its own confidence, and the answer ends with <code>path:start-end</code> spans of code: the lines to read, not the files. It learns from use: a note read after a search that ranked it lower keeps the question, so the next wording finds it first.</dd>
       <dt>4. Hooks keep it honest</dt>
@@ -421,7 +468,7 @@ read first (5 spans, 5.5 KB; sed -n 'a,bp' path):
 <section id="graph">
   <div class="wrap">
     <h2>Where it is, who calls it, what we said about it. One call.</h2>
-    <p class="sub">Every save reads the note for the files and symbols it names in backticks and keeps them as edges. Every checkout gets a code index: definitions with their end line, imports and call edges by name, built by scanning lines, with no parser, no model and no LLM.</p>
+    <p class="sub">Every save reads the note for the files and symbols it names in backticks and keeps them as edges. Every checkout gets a code index: Rust, JS/JSX/TS/TSX/MJS and Python are parsed with pure-Rust AST adapters by default (<code>CODE_VERSION = 28</code>, streaming single-file indexing); other languages (Kotlin, Java, Go, Swift, Ruby, PHP, C#, C/C++) use the built-in line scanner.</p>
     <p>Languages: Rust, Kotlin, Java, Python, TypeScript and JavaScript, Go, Swift, Ruby, PHP, C# and C/C++. C is read by its own grammar and finds 98% of what <code>ctags</code> finds on six real C and C++ trees; Go, Java, TypeScript and Python find 99% to 100% of the functions and types their own parsers find. <code>links</code> answers from both at once, and from the code alone when no note exists yet.</p>
     <dl class="spec" style="margin-top:16px">
       <dt>To edit a function</dt>
@@ -578,20 +625,21 @@ memcastle install</pre>
     <h2>What it costs to run</h2>
     <p class="sub">Measured on an M5 MacBook Air, release build. The rule behind every number: do less, allocate less, move less, measure.</p>
     <div class="figures" style="margin:0 0 22px">
-      <div class="fig"><b>6 MB</b><span>binary</span></div>
-      <div class="fig"><b>&lt;1 ms</b><span>keyword search, 5 MB resident</span></div>
-      <div class="fig"><b>90 ms</b><span>meaning search, warm</span></div>
-      <div class="fig"><b>3 ms</b><span>vector scan over 700 notes, 3,619 chunks</span></div>
+      <div class="fig"><b>7.6 MB</b><span>pure-Rust binary</span></div>
+      <div class="fig"><b>&lt;1 ms</b><span>keyword search, ~5 MB RSS</span></div>
+      <div class="fig"><b>~20 ms</b><span>meaning search p50 (13k chunks)</span></div>
+      <div class="fig"><b>~50 MB</b><span>peak search RSS, zero daemon</span></div>
+      <div class="fig"><b>39.7 MiB</b><span>AST index RSS (1,034 files)</span></div>
     </div>
     <dl class="spec">
       <dt>Binary</dt>
-      <dd>Rust, no runtime to install. Model and ONNX runtime download once, 390 MB.</dd>
+      <dd>Pure Rust (<code>libiconv</code> + <code>libSystem</code> only). No ONNX Runtime, no C parser runtime, no background daemon. Static model file is 31 MB on disk.</dd>
       <dt>Keyword search</dt>
-      <dd>Never loads the model.</dd>
+      <dd>Never loads the embedding table.</dd>
       <dt>Meaning search</dt>
-      <dd>230 ms cold. 274 MB while the model is loaded, released after five minutes idle.</dd>
-      <dt>700 notes, 3,619 chunks</dt>
-      <dd>19 MB on disk. A bit-packed prefilter keeps the scan linear and small.</dd>
+      <dd>~20 ms p50 and ~50 MB peak RSS over 13,072 chunks (down from 89.9 ms and 289.5 MB with EmbeddingGemma 2).</dd>
+      <dt>AST code indexing</dt>
+      <dd>Streams one file at a time with disk-backed temp staging (<code>temp_store = FILE</code>): 235 ms on memorycastle (36.0 MiB), 2.28 s on 1,034-file AbhiGram (39.7 MiB), 20.9 ms on explainer-skill (5.6&times; faster than scanner).</dd>
     </dl>
   </div>
 </section>
@@ -614,7 +662,7 @@ memcastle install</pre>
       <dt>Keyword search</dt>
       <dd>BM25 over the chunks through SQLite FTS5. No model is loaded; under 3 ms from a 9 MB process. Used alone when an identifier from the question is found verbatim.</dd>
       <dt>Meaning search</dt>
-      <dd>The question and every chunk as vectors from a local embedding model (EmbeddingGemma 2, 300M parameters, int8); ranked by cosine similarity, fused with BM25. 52 ms warm, 300 MB while the model is loaded.</dd>
+      <dd>The question and every chunk as 512d int8 vectors from mmap'd <code>minishlab/potion-retrieval-32M</code>, reranked with IDF-weighted MaxSim and bilinear bigrams, fused with BM25, and expanded with pre-truncation verified file neighbors (P4 K=12). ~20 ms p50, ~50 MB peak RSS, zero daemon.</dd>
       <dt>Confidence</dt>
       <dd>A number from 0 to 1 printed on every hit: the model's cosine rescaled between a floor and a ceiling set on a gold set, reduced when the question's rare words are absent from the chunk. Under 0.30 the hit is dropped and the answer is "no relevant note". An identifier found verbatim is 1.0.</dd>
       <dt>Gold set</dt>
@@ -659,9 +707,9 @@ memcastle guide                   # the instructions an agent follows
 memcastle uninstall --purge       # the reverse, notes stay</pre>
     <dl class="spec" style="margin-top:16px">
       <dt>Prerequisites</dt>
-      <dd>macOS Apple silicon or Linux x86_64 (prebuilt), otherwise Rust 1.85 and cargo.</dd>
+      <dd>macOS Apple silicon or Linux x86_64 (prebuilt), otherwise Rust 1.89 and cargo.</dd>
       <dt>Model</dt>
-      <dd>EmbeddingGemma 2, downloaded once with a pinned checksum. Everything lands under <code>~/.local/</code>.</dd>
+      <dd><code>minishlab/potion-retrieval-32M</code> (31 MB int8 static table, no ONNX). Everything lands under <code>~/.local/</code>.</dd>
       <dt>Codex</dt>
       <dd>Codex asks you to trust the hooks once with <code>/hooks</code>.</dd>
     </dl>

@@ -54,11 +54,21 @@ fn dot(blob: &[u8], q: &[f32]) -> f32 {
     blob.chunks_exact(4).zip(q).map(|(b, x)| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) * x).sum()
 }
 
-/// Confidence a learned match gives its note: `LEARNED_MIN_COSINE` is 0.5
+/// Confidence a learned match gives its note: `min_cosine()` is 0.5
 /// (verify), an identical question 1.0.
 pub fn confidence(cos: f32) -> f32 {
-    let lo = crate::limits::LEARNED_MIN_COSINE;
+    let lo = min_cosine();
     0.5 + 0.5 * ((cos - lo) / (1.0 - lo)).clamp(0.0, 1.0)
+}
+
+/// Active cosine floor for learned-question matches (`MEMORYCASTLE_LEARNED_MIN_COSINE`
+/// overrides `LEARNED_MIN_COSINE = 0.86` for calibration experiments).
+pub fn min_cosine() -> f32 {
+    std::env::var("MEMORYCASTLE_LEARNED_MIN_COSINE")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0 && *v < 1.0)
+        .unwrap_or(crate::limits::LEARNED_MIN_COSINE)
 }
 
 /// Logs an agent's search: the question, its other wordings, the notes
@@ -304,6 +314,44 @@ pub fn add_vector(conn: &Connection, project_id: i64, note_id: i64, query: &str,
     add(conn, project_id, note_id, query, &to_bytes(qvec), space_id, "manual")
 }
 
+/// Re-embeds any `learned` rows whose `space_id` differs from `space_id` so
+/// switching embedding models never silently orphans historical corrections
+/// and confirmations. Returns the number of rows migrated.
+pub fn reembed_space(conn: &Connection, space_id: i64, embedder: &mut dyn crate::embed::Embedder) -> Result<usize> {
+    let rows: Vec<(i64, String)> = conn
+        .prepare("SELECT id, query FROM learned WHERE space_id != ?1 ORDER BY id")?
+        .query_map([space_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let dims = embedder.dims();
+    let batch_sz = embedder.preferred_batch_size().max(1);
+    let mut flat = Vec::new();
+    let mut updated = 0usize;
+    let tx = conn.unchecked_transaction()?;
+    {
+        let mut stmt = tx.prepare("UPDATE learned SET vec = ?2, space_id = ?3, bits = ?4 WHERE id = ?1")?;
+        for chunk in rows.chunks(batch_sz) {
+            let texts: Vec<&str> = chunk.iter().map(|(_, q)| q.as_str()).collect();
+            flat.clear();
+            embedder.embed(&texts, &mut flat)?;
+            for (i, (id, _)) in chunk.iter().enumerate() {
+                let start = i * dims;
+                let end = start + dims;
+                if end <= flat.len() {
+                    let blob = to_bytes(&flat[start..end]);
+                    let bits = bits_of_blob(&blob);
+                    stmt.execute(params![id, blob, space_id, bits])?;
+                    updated += 1;
+                }
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(updated)
+}
+
 /// What learned questions within `LEARNED_MIN_COSINE` of the question
 /// point at: their notes, best first, as (note id, cosine), and the code
 /// ranges their askers read next, best first. A superseded note's questions
@@ -349,7 +397,7 @@ pub fn matches(conn: &Connection, project_ids: &[i64], space_id: i64, qvec: &[f3
                 continue;
             }
             let cos = dot(&blob, qvec);
-            if cos < crate::limits::LEARNED_MIN_COSINE {
+            if cos < min_cosine() {
                 continue;
             }
             if let Some(code) = code.filter(|_| a > 0) {

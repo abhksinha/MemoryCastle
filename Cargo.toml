@@ -1,11 +1,11 @@
 [package]
 name = "memorycastle"
-version = "1.0.9"
+version = "2.0.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/abhksinha/MemoryCastle"
 description = "Per-project memory of decisions, rejected attempts, measurements and preferences for coding agents"
-rust-version = "1.85"
+rust-version = "1.89"
 
 [[bin]]
 name = "memorycastle"
@@ -24,6 +24,16 @@ serde_json = "1"
 half = "2.7"
 sha2 = "0.11"
 libc = "0.2"
+
+# Pure-Rust AST adapters (MSRV 1.85 compatible, permissive MIT/Apache-2.0).
+ra_ap_syntax = "0.0.273"
+oxc_allocator = "0.75.0"
+oxc_ast = "0.75.0"
+oxc_ast_visit = "0.75.0"
+oxc_parser = { version = "0.75.0", default-features = false }
+oxc_span = "0.75.0"
+oxc_syntax = "0.75.0"
+rustpython-parser = { version = "0.4.0", default-features = false, features = ["location", "num-bigint"] }
 
 # Embedding runtime (stage 3). Keyword search never touches these.
 ort = { version = "=2.0.0-rc.14", default-features = false, features = ["std", "load-dynamic", "coreml"], optional = true }

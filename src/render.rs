@@ -86,6 +86,11 @@ pub fn search(conn: &Connection, hits: &[Hit], read_spans: &[ReadSpan], o: &Opti
             n if n <= crate::limits::CONTEXT_ITEMS => format!("{sup}  code changed since: {}", h.code_changed.join(", ")),
             n => format!("{sup}  code changed since: {} +{} more", h.code_changed[..crate::limits::CONTEXT_ITEMS].join(", "), n - crate::limits::CONTEXT_ITEMS),
         };
+        let sup = if h.draft_modified {
+            format!("{sup}  draft modified (showing older indexed version)")
+        } else {
+            sup
+        };
         let proj = if multi { format!("  [{}]", h.project) } else { String::new() };
         let (snippet, off) = if o.sections { (String::new(), 0) } else { crate::search::focus(&h.text, o.query, SEARCH_CHUNK_BYTES / 3) };
         let (title, section) = split_heading(&h.heading);
@@ -334,6 +339,9 @@ fn brief(conn: &Connection, hits: &[Hit], read_spans: &[ReadSpan], o: &Options) 
             let n = crate::limits::CONTEXT_ITEMS;
             let more = if changed.len() > n { format!(" +{} more", changed.len() - n) } else { String::new() };
             facts.push(format!("may be stale: {}{more} changed since", changed.iter().take(n).map(|c| c.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+        if h.draft_modified {
+            facts.push("draft modified on disk, showing older indexed version".to_string());
         }
         if multi {
             facts.push(format!("project {}", h.project));

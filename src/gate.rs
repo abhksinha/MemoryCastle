@@ -97,25 +97,57 @@ fn notes_key(session: &str) -> String {
     format!("gatenotes:{session}")
 }
 
-/// Notes a hook's `links --once` printed in this session, by id.
-pub fn notes_shown(conn: &Connection, session: &str) -> Result<HashSet<i64>> {
-    Ok(db::meta_get(conn, &notes_key(session))?.unwrap_or_default().split(',').filter_map(|x| x.parse().ok()).collect())
+/// Notes a hook's `links --once` printed in this session, mapped to the
+/// content fingerprint delivered (`""` for legacy id-only entries).
+pub fn notes_shown_fingerprints(conn: &Connection, session: &str) -> Result<std::collections::HashMap<i64, String>> {
+    let mut out = std::collections::HashMap::new();
+    let raw = db::meta_get(conn, &notes_key(session))?.unwrap_or_default();
+    for entry in raw.split(',').filter(|s| !s.is_empty()) {
+        if let Some((id_s, fp)) = entry.split_once(':') {
+            if let Ok(id) = id_s.parse::<i64>() {
+                out.insert(id, fp.to_string());
+            }
+        } else if let Ok(id) = entry.parse::<i64>() {
+            out.insert(id, String::new());
+        }
+    }
+    Ok(out)
 }
 
-/// Adds notes to the session's printed set.
-pub fn mark_notes_shown(conn: &Connection, session: &str, ids: impl Iterator<Item = i64>) -> Result<()> {
+/// Notes a hook's `links --once` printed in this session, by id.
+pub fn notes_shown(conn: &Connection, session: &str) -> Result<HashSet<i64>> {
+    Ok(notes_shown_fingerprints(conn, session)?.into_keys().collect())
+}
+
+/// Adds or updates notes in the session's printed set with their content
+/// fingerprints so unchanged facts stay suppressed and changed facts reissue.
+pub fn mark_notes_shown_fp(conn: &Connection, session: &str, items: impl Iterator<Item = (i64, String)>) -> Result<()> {
     if db::is_readonly(conn) {
         return Ok(());
     }
-    let mut have = notes_shown(conn, session)?;
-    let before = have.len();
-    have.extend(ids);
-    if have.len() == before {
+    let mut have = notes_shown_fingerprints(conn, session)?;
+    let mut changed = false;
+    for (id, fp) in items {
+        if have.get(&id).map(String::as_str) != Some(fp.as_str()) {
+            have.insert(id, fp);
+            changed = true;
+        }
+    }
+    if !changed {
         return Ok(());
     }
-    let mut v: Vec<i64> = have.into_iter().collect();
-    v.sort_unstable();
-    db::meta_set(conn, &notes_key(session), &v.iter().map(i64::to_string).collect::<Vec<_>>().join(","))
+    let mut v: Vec<(i64, String)> = have.into_iter().collect();
+    v.sort_by_key(|(id, _)| *id);
+    let encoded: Vec<String> = v
+        .into_iter()
+        .map(|(id, fp)| if fp.is_empty() { id.to_string() } else { format!("{id}:{fp}") })
+        .collect();
+    db::meta_set(conn, &notes_key(session), &encoded.join(","))
+}
+
+/// Adds notes to the session's printed set (without fingerprints).
+pub fn mark_notes_shown(conn: &Connection, session: &str, ids: impl Iterator<Item = i64>) -> Result<()> {
+    mark_notes_shown_fp(conn, session, ids.map(|id| (id, String::new())))
 }
 
 /// The edit gate's mode, `block`, `context` or `off`: `MEMORYCASTLE_GATE`

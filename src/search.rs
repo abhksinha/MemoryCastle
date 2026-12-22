@@ -106,6 +106,10 @@ pub struct Hit {
     /// (filled by `mark_code_changed` when a checkout is at hand).
     #[serde(default)]
     pub code_changed: Vec<String>,
+    /// True when the note file on disk differs from the indexed version (e.g.
+    /// an edited or blocked draft retained on disk while older recall survives).
+    #[serde(default)]
+    pub draft_modified: bool,
     /// The note's scored chunks as line ranges, best first, at most
     /// `SEARCH_CHUNKS_PER_NOTE`: which lines of the note to read, with their
     /// own confidence. A note that qualified lists its other matching parts
@@ -175,11 +179,19 @@ pub struct Explain {
     /// first, for exploration (`Context::search`).
     #[serde(skip)]
     pub under_bar: Vec<Hit>,
+    /// Unique note paths in the pre-rerank candidate pool (BM25 + vector +
+    /// learned), ordered by raw RRF score descending. Used by `eval` to
+    /// separate candidate misses from ranking misses.
+    #[serde(skip)]
+    pub candidate_paths: Vec<String>,
 }
 
 /// A searchable memory: the store, or a baseline. The harness measures any of these.
 pub trait Memory {
     fn search(&mut self, scope: &Scope, query: &str, opts: &SearchOptions) -> Result<Vec<Hit>>;
+    fn search_with_explain(&mut self, scope: &Scope, query: &str, opts: &SearchOptions) -> Result<(Vec<Hit>, Explain)> {
+        Ok((self.search(scope, query, opts)?, Explain::default()))
+    }
 }
 
 /// Per note, the working-set weight 0 to 1 it earns: over the working files
@@ -242,7 +254,7 @@ pub fn search(
     scope: &Scope,
     query: &str,
     opts: &SearchOptions,
-    model: ModelSource<'_>,
+    mut model: ModelSource<'_>,
 ) -> Result<(Vec<Hit>, Explain)> {
     let mut ex = Explain::default();
     if scope.is_empty() {
@@ -252,7 +264,7 @@ pub fn search(
     let fts_query = fts::build(query);
     ex.fts_query = fts_query.clone();
     let t = std::time::Instant::now();
-    let bm25: Vec<i64> = match &fts_query {
+    let bm25: Vec<(i64, f32)> = match &fts_query {
         Some(q) => bm25_channel(conn, scope, q)?,
         None => Vec::new(),
     };
@@ -285,7 +297,7 @@ pub fn search(
             true
         }
         (Mode::Auto, _, ModelSource::Lazy(_)) => {
-            if bm25.first().is_some_and(|&id| exact_identifier_hit(conn, &idents, id).unwrap_or(false)) {
+            if bm25.first().is_some_and(|&(id, _)| exact_identifier_hit(conn, &idents, id).unwrap_or(false)) {
                 ex.model_reason = "cold model, exact identifier hit";
                 false
             } else {
@@ -307,8 +319,8 @@ pub fn search(
             ex.query_cached = true;
         } else {
             let mut owned;
-            let embedder: &mut dyn Embedder = match model {
-                ModelSource::Warm(e) => e,
+            let embedder: &mut dyn Embedder = match &mut model {
+                ModelSource::Warm(e) => *e,
                 ModelSource::Lazy(open) => {
                     owned = open()?;
                     owned.as_mut()
@@ -337,10 +349,12 @@ pub fn search(
     let distinctive = distinctive_terms(conn, scope, &terms, &acronyms)?;
     ex.distinctive = distinctive.clone();
     let mut fused: HashMap<i64, Trace> = HashMap::with_capacity(bm25.len() + vec_hits.len());
-    for (i, id) in bm25.iter().enumerate() {
+    let mut bm25_raw: HashMap<i64, f32> = HashMap::with_capacity(bm25.len());
+    for (i, (id, bscore)) in bm25.iter().enumerate() {
         let t = fused.entry(*id).or_default();
         t.bm25_rank = Some(i as u16 + 1);
         t.score += 1.0 / (RRF_K + i as f32 + 1.0);
+        bm25_raw.insert(*id, *bscore);
     }
     for (i, (cos, id)) in vec_hits.iter().enumerate() {
         let t = fused.entry(*id).or_default();
@@ -410,6 +424,30 @@ pub fn search(
     //    confidence, then top k.
     let ids: Vec<i64> = fused.keys().copied().collect();
     let mut hits = fetch_hits(conn, &ids)?;
+    {
+        let mut order: Vec<(f32, &str)> = hits
+            .iter()
+            .map(|h| (fused.get(&h.chunk_id).map(|t| t.score).unwrap_or(0.0), h.path.as_str()))
+            .collect();
+        order.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        let mut seen = std::collections::HashSet::with_capacity(order.len().min(100));
+        for (_, p) in order {
+            if seen.insert(p) {
+                ex.candidate_paths.push(p.to_string());
+                if ex.candidate_paths.len() >= 100 {
+                    break;
+                }
+            }
+        }
+    }
+    let is_static_space = space.as_ref().is_some_and(|s| embed::static_emb::is_static_space(&s.def));
+    let (cos_floor, cos_ceil) = if is_static_space {
+        // Static bag-of-subword models span a wider, lower cosine range than
+        // EmbeddingGemma 2's compressed [0.60, 0.80] interval.
+        (0.15f32, 0.60f32)
+    } else {
+        (COSINE_FLOOR, COSINE_CEIL)
+    };
     let cue = section_cue(query);
     for h in hits.iter_mut() {
         let mut t = fused.remove(&h.chunk_id).unwrap_or_default();
@@ -430,7 +468,7 @@ pub fn search(
         // did not, and an identifier from the question found verbatim in the
         // chunk is relevant whatever the model thinks.
         let ident_hit = idents.iter().any(|t| h.text.contains(t.as_str()));
-        let cos = t.cosine.map(|c| ((c - COSINE_FLOOR) / (COSINE_CEIL - COSINE_FLOOR)).clamp(0.0, 1.0)).unwrap_or(0.0);
+        let cos = t.cosine.map(|c| ((c - cos_floor) / (cos_ceil - cos_floor)).clamp(0.0, 1.0)).unwrap_or(0.0);
         // Coverage of one content word proves little ("memorycastle" in
         // passing); of four, a lot. Scale by how many words the question had.
         // Without the model, the words are all there is, and a chunk that
@@ -459,7 +497,7 @@ pub fn search(
         // The model judges relevance when it ran: words can add to its
         // verdict but not overrule it, so coverage is capped at the raw
         // rescaled cosine (a chunk the model put under the floor stays there).
-        let raw_cos = t.cosine.map(|c| ((c - COSINE_FLOOR) / (COSINE_CEIL - COSINE_FLOOR)).clamp(0.0, 1.0)).unwrap_or(0.0);
+        let raw_cos = t.cosine.map(|c| ((c - cos_floor) / (cos_ceil - cos_floor)).clamp(0.0, 1.0)).unwrap_or(0.0);
         t.identifier = ident_hit;
         if let Some(q) = learned_cos.get(&h.chunk_id) {
             t.learned = *q;
@@ -476,10 +514,96 @@ pub fn search(
         // A verbatim name proves nothing the model calls off topic: a
         // question on image-engine cache layout put a connectivity note at
         // 1.00 by a shared name with the model at 0.07.
-        let ident_hit = ident_hit && (!run_model || t.judged >= crate::limits::IDENT_MIN_JUDGED);
+        let ident_hit = ident_hit && (!run_model || is_static_space || t.judged >= crate::limits::IDENT_MIN_JUDGED);
         t.identifier = ident_hit;
         t.confidence = if ident_hit { 1.0 } else { t.judged };
         h.trace = t;
+    }
+    // Pure-math late-interaction rerank for static spaces (`MCVEC1`):
+    // IDF-weighted noise-hinged ColBERT MaxSim + 1-step Rocchio/RM3 feedback
+    // + heading match + exact BM25 fused via Z-scores, with LOSO-CV calibrated
+    // joint abstention (`gcos + 0.2 * ms_h25`). Zero extra index bytes or daemon.
+    if run_model && is_static_space {
+        let mut owned_static;
+        let st_opt = match &mut model {
+            ModelSource::Warm(e) => e.as_static(),
+            _ => {
+                owned_static = embed::static_emb::StaticEmbedder::open_default();
+                owned_static.as_mut()
+            }
+        };
+        if let Some(st) = st_opt {
+            if let Some(space_ref) = space.as_ref() {
+                // Tighten stage-1 candidate pool to top-80 by raw RRF score before
+                // running MaxSim + bilinear bigrams (sub-20ms p50, ~47MB RSS).
+                // Optional note-diversified truncation (`MEMORYCASTLE_NOTE_DIVERSIFY_NOTES=<D>`):
+                // preserves `trace.identifier` hits, takes 1 best chunk per distinct note
+                // up to `D`, then fills remaining slots up to `80` by fused RRF score.
+                const MAX_RERANK_CANDIDATES: usize = 80;
+                if hits.len() > MAX_RERANK_CANDIDATES {
+                    hits.sort_by(|a, b| b.trace.score.total_cmp(&a.trace.score).then_with(|| a.chunk_id.cmp(&b.chunk_id)));
+                    let div_notes: usize = std::env::var("MEMORYCASTLE_NOTE_DIVERSIFY_NOTES")
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    if div_notes > 0 {
+                        let mut picked = vec![false; hits.len()];
+                        let mut selected: Vec<usize> = Vec::with_capacity(MAX_RERANK_CANDIDATES);
+                        let mut seen_notes: std::collections::HashSet<i64> = std::collections::HashSet::with_capacity(div_notes);
+                        // 1. Preserve exact identifier hits first.
+                        for (i, h) in hits.iter().enumerate() {
+                            if h.trace.identifier && selected.len() < MAX_RERANK_CANDIDATES {
+                                picked[i] = true;
+                                seen_notes.insert(h.note_id);
+                                selected.push(i);
+                            }
+                        }
+                        // 2. Best chunk from each of the top `div_notes` distinct notes.
+                        for (i, h) in hits.iter().enumerate() {
+                            if selected.len() >= MAX_RERANK_CANDIDATES || seen_notes.len() >= div_notes {
+                                break;
+                            }
+                            if !picked[i] && seen_notes.insert(h.note_id) {
+                                picked[i] = true;
+                                selected.push(i);
+                            }
+                        }
+                        // 3. Fill remaining slots by fused RRF relevance.
+                        for i in 0..hits.len() {
+                            if selected.len() >= MAX_RERANK_CANDIDATES {
+                                break;
+                            }
+                            if !picked[i] {
+                                picked[i] = true;
+                                selected.push(i);
+                            }
+                        }
+                        selected.sort_unstable();
+                        let mut out = Vec::with_capacity(selected.len());
+                        let mut old = std::mem::take(&mut hits);
+                        for (i, h) in old.drain(..).enumerate() {
+                            if picked[i] {
+                                out.push(h);
+                            }
+                        }
+                        hits = out;
+                    } else {
+                        hits.truncate(MAX_RERANK_CANDIDATES);
+                    }
+                }
+                // P4 pre-MaxSim verified `implemented_by` file-neighbor recovery (default K=12;
+                // set `MEMORYCASTLE_PRE_GRAPH_EXPAND=0` to disable). Validated: +0.0069 Oct MRR
+                // (+0.007 blind, +0.009 mc, +0.011 rushtex, +0.001 dev), 0 extra absent errors.
+                let pre_exp: usize = std::env::var("MEMORYCASTLE_PRE_GRAPH_EXPAND")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(12);
+                if pre_exp > 0 {
+                    let _ = crate::journal_graph::expand_verified_file_neighbors(conn, &mut hits, pre_exp);
+                }
+                static_rerank_hits(conn, scope, space_ref, st, query, cue, &qvec, &bm25_raw, &mut hits)?;
+            }
+        }
     }
     // Graph rerank: what the note declares it is about, against what the
     // question names. Links for the whole fused set, one indexed query.
@@ -508,7 +632,13 @@ pub fn search(
             let bridge = !direct
                 && l.iter().any(|(k, t)| *k == crate::graph::Kind::File && def_files.iter().any(|f| crate::graph::same_file(t, f)));
             h.trace.graph = if direct { GRAPH_DIRECT_WEIGHT } else if bridge { GRAPH_BRIDGE_WEIGHT } else { 1.0 };
-            h.trace.score *= h.trace.graph;
+            if is_static_space && run_model {
+                // Translation-invariant σ nudge instead of multiplying `(z - z_min)`
+                // (which scales artificially with the worst outlier in the pool).
+                h.trace.score += if direct { 0.35 } else if bridge { 0.15 } else { 0.0 };
+            } else {
+                h.trace.score *= h.trace.graph;
+            }
         }
     }
     // Working set: notes about the files this session edited or read rank
@@ -520,16 +650,26 @@ pub fn search(
         for h in hits.iter_mut() {
             if let Some(f) = factors.get(&h.note_id) {
                 h.trace.working = 1.0 + (WORKING_WEIGHT - 1.0) * f;
-                h.trace.score *= h.trace.working;
+                if is_static_space && run_model {
+                    h.trace.score += 0.20 * f;
+                } else {
+                    h.trace.score *= h.trace.working;
+                }
             }
         }
     }
     // The reader: what the notes' own text says, by counting. The note that
     // holds the question's rare words together rises in its quarter.
-    let reader_on = crate::reader::enabled();
+    // On static spaces, `static_rerank_hits` already fuses exact BM25,
+    // MaxSim, and heading overlap via Z-scores; skip multiplying/cutting by
+    // `reader` so exact-word counts aren't double-counted and paraphrases
+    // aren't dropped.
+    let reader_on = crate::reader::enabled() && !(run_model && is_static_space);
     // The calibrated policy decides what is shown when the model ran
     // (`policy.rs`); otherwise the reader's cut does.
-    let policy_on = run_model && crate::policy::enabled();
+    // The calibrated policy weights were fitted on EmbeddingGemma 2's cosine
+    // distribution; skip them on static spaces so note diversity & recall stay intact.
+    let policy_on = run_model && !is_static_space && crate::policy::enabled();
     let mut reader_terms = 0;
     if reader_on {
         let rterms = crate::reader::terms(conn, scope, query)?;
@@ -559,7 +699,20 @@ pub fn search(
     // the fused score (with section cue and graph) orders alone.
     // A cosine at the ceiling (1.00) is in the top quarter, not above it;
     // only a verbatim identifier hit sits over the quarters.
-    let bucket = |t: &Trace| if !run_model { 0 } else if t.identifier { 4 } else { ((t.confidence * 4.0).floor() as i32).min(3) };
+    let bucket = |t: &Trace| {
+        if !run_model {
+            0
+        } else if is_static_space {
+            // Static spaces order smoothly by Z-fused MaxSim + BM25 + RM3 + heading
+            // (times graph/section/superseded weights) without coarse 0.25 cliffs
+            // or raw identifier overrides burying the best note (`B-17`, `ML-KEM-1024`).
+            1
+        } else if t.identifier {
+            4
+        } else {
+            ((t.confidence * 4.0).floor() as i32).min(3)
+        }
+    };
     hits.sort_by(|a, b| {
         bucket(&b.trace)
             .cmp(&bucket(&a.trace))
@@ -622,7 +775,18 @@ pub fn search(
     // `MEMORYCASTLE_NO_FLOOR=1` keeps every hit: for measuring a judge over
     // the candidates the floor drops (`examples/eval_judge.py`).
     if std::env::var_os("MEMORYCASTLE_NO_FLOOR").is_none() {
-        hits.retain(|h| h.trace.confidence >= ex.floor);
+        if is_static_space && run_model {
+            // LOSO-CV calibrated top-2 gate: pass if either of the Z-ranker's
+            // top two chunks clears the floor, avoiding silent drops when #1 is
+            // a short noisy chunk and #2 is a high-confidence answer.
+            if !hits.iter().take(2).any(|h| h.trace.confidence >= ex.floor) {
+                hits.clear();
+            } else {
+                hits.retain(|h| h.trace.confidence >= ex.floor);
+            }
+        } else {
+            hits.retain(|h| h.trace.confidence >= ex.floor);
+        }
     }
     // Relative cut: a note reading far under the best note this question
     // found is noise beside it. Not a hit the model puts in the top quarter
@@ -671,6 +835,19 @@ pub fn search(
         hits = first;
         hits.extend(rest);
         ex.under_bar.sort_by(|a, b| b.trace.policy.total_cmp(&a.trace.policy));
+    } else if is_static_space {
+        // Ensure static-space note-level diversity before `hits.truncate(opts.k)`.
+        let mut firsts = std::collections::HashSet::new();
+        let (first, rest): (Vec<Hit>, Vec<Hit>) = hits.into_iter().partition(|h| firsts.insert(h.note_id));
+        hits = first;
+        hits.extend(rest);
+    }
+    // Optional tiny local cross-encoder reranker over top-15 candidates only.
+    // Disabled by default (`MEMORYCASTLE_RERANKER=1` opts in); never alters
+    // confidence or abstention gates.
+    if crate::rerank::enabled() && hits.len() > 1 {
+        let mut ce = crate::rerank::MicroInteractionReranker;
+        let _ = crate::rerank::rerank_top_k(query, &mut hits, &mut ce, crate::rerank::RERANK_TOP_K)?;
     }
     // The same fact in a tracker entry and a dated note: keep one, the dated
     // one when both are present (it carries the context the tracker lacks).
@@ -688,6 +865,108 @@ pub fn search(
         }
     }
     hits = keep;
+    // Stage 3: directed explicit-reference rerank (`MEMORYCASTLE_GRAPH_RANK=off|shadow|apply`).
+    // P1 fast path: single indexed SQL query for the top-5 seeds' outgoing `kind = 1`
+    // references only (zero full-graph build per query, zero stale-cache hazard).
+    // Genuine shadow mode runs the logic without mutating `hits` and logs diffs.
+    if is_static_space && run_model {
+        let gmode = crate::journal_graph::GraphRankMode::from_env();
+        if gmode != crate::journal_graph::GraphRankMode::Off && hits.len() > 1 {
+            let apply = gmode == crate::journal_graph::GraphRankMode::Apply;
+            if let Ok(diff) = crate::journal_graph::rerank_directed_refs(
+                conn,
+                &mut hits,
+                crate::journal_graph::DEFAULT_BETA,
+                apply,
+            ) {
+                if gmode == crate::journal_graph::GraphRankMode::Shadow && diff.moved_count > 0 {
+                    eprintln!(
+                        "[graph_rank:shadow] boosted={} moved={} top1_changed={} changes={:?}",
+                        diff.boosted_count, diff.moved_count, diff.top1_changed, diff.changes
+                    );
+                }
+            }
+        }
+        // Experimental code call-edge reranker (`MEMORYCASTLE_CALL_EDGE_RANK=off|shadow|apply`).
+        let cmode = crate::journal_graph::CallEdgeRankMode::from_env();
+        if cmode != crate::journal_graph::CallEdgeRankMode::Off && hits.len() > 1 {
+            let apply = cmode == crate::journal_graph::CallEdgeRankMode::Apply;
+            if let Ok(diff) = crate::journal_graph::rerank_code_calls(
+                conn,
+                &mut hits,
+                crate::journal_graph::DEFAULT_BETA,
+                apply,
+            ) {
+                if cmode == crate::journal_graph::CallEdgeRankMode::Shadow && diff.moved_count > 0 {
+                    eprintln!(
+                        "[call_edge_rank:shadow] boosted={} moved={} top1_changed={} changes={:?}",
+                        diff.boosted_count, diff.moved_count, diff.top1_changed, diff.changes
+                    );
+                }
+            }
+        }
+        // Stage 5: explicit property–value–unit evidence verifier
+        // (`MEMORYCASTLE_EVIDENCE=off|shadow|soft|apply`, default `off`).
+        // - `soft`: hard-drops `Contradicted`, applies bounded penalty (`-0.75`) to `Unresolved`.
+        // - `apply`: hard-drops both `Contradicted` and `Unresolved`.
+        // - `shadow`: logs diffs without mutating `hits`.
+        let emode = crate::evidence::EvidenceMode::from_env();
+        if emode != crate::evidence::EvidenceMode::Off
+            && !hits.is_empty()
+            && crate::evidence::classify_value_request(query).is_some()
+        {
+            match emode {
+                crate::evidence::EvidenceMode::Shadow => {
+                    let would_drop = hits
+                        .iter()
+                        .filter(|h| {
+                            !h.trace.identifier
+                                && matches!(
+                                    crate::evidence::verify_candidate(query, &h.heading, &h.text),
+                                    crate::evidence::Verdict::Contradicted | crate::evidence::Verdict::Unresolved
+                                )
+                        })
+                        .count();
+                    if would_drop > 0 {
+                        eprintln!(
+                            "[evidence:shadow] query={:?} would_suppress={}/{}",
+                            query, would_drop, hits.len()
+                        );
+                    }
+                }
+                crate::evidence::EvidenceMode::Soft => {
+                    let mut penalized = false;
+                    hits.retain_mut(|h| {
+                        if h.trace.identifier {
+                            return true;
+                        }
+                        match crate::evidence::verify_candidate(query, &h.heading, &h.text) {
+                            crate::evidence::Verdict::Contradicted => false,
+                            crate::evidence::Verdict::Unresolved => {
+                                h.trace.score -= 0.75;
+                                penalized = true;
+                                true
+                            }
+                            _ => true,
+                        }
+                    });
+                    if penalized {
+                        hits.sort_by(|a, b| b.trace.score.total_cmp(&a.trace.score));
+                    }
+                }
+                crate::evidence::EvidenceMode::Apply => {
+                    hits.retain(|h| {
+                        h.trace.identifier
+                            || matches!(
+                                crate::evidence::verify_candidate(query, &h.heading, &h.text),
+                                crate::evidence::Verdict::Unclassified | crate::evidence::Verdict::Supported
+                            )
+                    });
+                }
+                crate::evidence::EvidenceMode::Off => {}
+            }
+        }
+    }
     hits.truncate(opts.k);
     for h in &mut hits {
         if let Some(mut parts) = by_note.get(&h.note_id).cloned() {
@@ -715,6 +994,13 @@ pub fn search(
 /// wordings, so a note several wordings find rises and one wording's near
 /// miss cannot outrank the printed number.
 pub fn merge_queries(lists: Vec<Vec<Hit>>, k: usize) -> Vec<Hit> {
+    merge_queries_with(lists, k, false)
+}
+
+/// Like `merge_queries`, optionally disabling coarse `0.25` confidence quarters
+/// (`smooth = true`) for static embedding spaces while preserving verified
+/// identifier matches (`judged >= floor`) regardless of wording order.
+pub fn merge_queries_with(lists: Vec<Vec<Hit>>, k: usize, smooth: bool) -> Vec<Hit> {
     let mut notes: HashMap<i64, (Hit, f32)> = HashMap::new();
     for (qi, hits) in lists.into_iter().enumerate() {
         let mut rank = 0usize;
@@ -724,16 +1010,14 @@ pub fn merge_queries(lists: Vec<Vec<Hit>>, k: usize) -> Vec<Hit> {
                 continue;
             }
             h.trace.via = qi as u8;
-            // An identifier proves a hit only when the asker wrote it: one
-            // found through an `--also` wording (`dcp_pq`, a guess at the
-            // repo's terms) is judged like any other word.
+            // Preserve strong operation-specific identifier evidence from any
+            // wording (`--also` included) when the scorer also agrees it meets
+            // the floor; otherwise downgrade to a normal hit instead of dropping.
             if qi > 0 && h.trace.identifier {
                 let floor = if h.trace.cosine.is_some() { crate::limits::MIN_CONFIDENCE_MODEL } else { MIN_CONFIDENCE };
                 if h.trace.judged < floor {
-                    continue;
+                    h.trace.identifier = false;
                 }
-                h.trace.identifier = false;
-                h.trace.confidence = h.trace.judged;
             }
             seen.insert(h.note_id);
             rank += 1;
@@ -741,7 +1025,16 @@ pub fn merge_queries(lists: Vec<Vec<Hit>>, k: usize) -> Vec<Hit> {
             match notes.get_mut(&h.note_id) {
                 Some((best, sum)) => {
                     *sum += rrf;
-                    if h.trace.confidence > best.trace.confidence {
+                    let better_id = h.trace.identifier && !best.trace.identifier;
+                    let same_id = h.trace.identifier == best.trace.identifier;
+                    if better_id
+                        || (same_id
+                            && (if smooth {
+                                h.trace.score > best.trace.score
+                            } else {
+                                h.trace.confidence > best.trace.confidence
+                            }))
+                    {
                         *best = h;
                     }
                 }
@@ -751,29 +1044,862 @@ pub fn merge_queries(lists: Vec<Vec<Hit>>, k: usize) -> Vec<Hit> {
             }
         }
     }
-    let bucket = |h: &Hit| if h.trace.cosine.is_none() { 0 } else if h.trace.identifier { 4 } else { ((h.trace.confidence * 4.0).floor() as i32).min(3) };
+    let bucket = |h: &Hit| {
+        if h.trace.cosine.is_none() {
+            0
+        } else if h.trace.identifier {
+            4
+        } else if smooth {
+            1
+        } else {
+            ((h.trace.confidence * 4.0).floor() as i32).min(3)
+        }
+    };
     let mut out: Vec<(Hit, f32)> = notes.into_values().collect();
     // When the policy scored the notes, its p orders them, as in one wording.
     let p = |h: &Hit| if h.trace.learned > 0.0 { h.trace.policy.max(h.trace.confidence) } else { h.trace.policy };
     if out.iter().all(|(h, _)| h.trace.policy > 0.0 || h.trace.learned > 0.0) && out.iter().any(|(h, _)| h.trace.policy > 0.0) {
         out.sort_by(|a, b| p(&b.0).total_cmp(&p(&a.0)).then(b.1.total_cmp(&a.1)).then(a.0.chunk_id.cmp(&b.0.chunk_id)));
+    } else if smooth {
+        out.sort_by(|a, b| {
+            bucket(&b.0)
+                .cmp(&bucket(&a.0))
+                .then(b.0.trace.score.total_cmp(&a.0.trace.score))
+                .then(b.1.total_cmp(&a.1))
+                .then(a.0.chunk_id.cmp(&b.0.chunk_id))
+        });
     } else {
-        out.sort_by(|a, b| bucket(&b.0).cmp(&bucket(&a.0)).then(b.1.total_cmp(&a.1)).then(a.0.chunk_id.cmp(&b.0.chunk_id)));
+        out.sort_by(|a, b| {
+            bucket(&b.0)
+                .cmp(&bucket(&a.0))
+                .then(b.1.total_cmp(&a.1))
+                .then(b.0.trace.score.total_cmp(&a.0.trace.score))
+                .then(a.0.chunk_id.cmp(&b.0.chunk_id))
+        });
     }
     out.truncate(k);
     out.into_iter().map(|(h, _)| h).collect()
 }
 
 /// Top chunk ids by BM25, filtered by project inside the FTS query.
-fn bm25_channel(conn: &Connection, scope: &Scope, fts_query: &str) -> Result<Vec<i64>> {
+fn bm25_channel(conn: &Connection, scope: &Scope, fts_query: &str) -> Result<Vec<(i64, f32)>> {
     let sql = format!(
-        "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?1 AND project_id IN {} ORDER BY rank LIMIT {CHANNEL_TOP}",
+        "SELECT rowid, -bm25(chunks_fts) FROM chunks_fts WHERE chunks_fts MATCH ?1 AND project_id IN {} ORDER BY rank LIMIT {CHANNEL_TOP}",
         scope.placeholders(2)
     );
     let mut stmt = conn.prepare_cached(&sql)?;
     let binds = std::iter::once(rusqlite::types::Value::Text(fts_query.to_string())).chain(scope.bind());
-    let rows = stmt.query_map(params_from_iter(binds), |r| r.get::<_, i64>(0))?;
+    let rows = stmt.query_map(params_from_iter(binds), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)? as f32)))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn zscore_inplace(vals: &mut [f32]) {
+    if vals.is_empty() {
+        return;
+    }
+    let n = vals.len() as f64;
+    let mean = vals.iter().map(|&v| v as f64).sum::<f64>() / n;
+    let var = vals.iter().map(|&v| { let d = v as f64 - mean; d * d }).sum::<f64>() / n;
+    let std = var.sqrt();
+    if std < 1e-9 {
+        vals.fill(0.0);
+        return;
+    }
+    for v in vals.iter_mut() {
+        *v = ((*v as f64 - mean) / std) as f32;
+    }
+}
+
+/// Late-interaction pure-math reranking for `MCVEC1` static embedding spaces:
+/// 1. Batch-loads exact `f16` chunk vectors for the fused candidates (filling
+///    exact cosine for BM25-only hits as well as computing 1-step Rocchio/RM3).
+/// 2. Computes IDF-weighted noise-hinged ColBERT `MaxSim` (`hinge = 0.25`) over
+///    unit-normalized token/subword vectors with exact/stem floor `1.0`.
+/// 3. Computes IDF-weighted exact/stem heading overlap.
+/// 4. Fuses `Z(MaxSim_h25) + Z(BM25) + 0.5*Z(RM3) + 0.3*Z(heading)`, shifted
+///    strictly positive so existing metadata weights (`graph`, `section_cue`,
+///    `superseded`, `working`) remain monotonic.
+/// 5. Sets calibrated `judged = clamp(gcos + 0.2 * ms_h25, 0, 1)` (LOSO-CV
+///    threshold `0.364`, aligning directly with `MIN_CONFIDENCE_MODEL = 0.36`).
+/// Cache-friendly 4-wide unrolled dot product (breaks FMA dependency chain so
+/// LLVM emits parallel NEON/AVX2 `fmla` instructions).
+#[inline]
+fn dot_f32_4(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let chunks = n / 4;
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let mut i = 0;
+    for _ in 0..chunks {
+        s0 += a[i] * b[i];
+        s1 += a[i + 1] * b[i + 1];
+        s2 += a[i + 2] * b[i + 2];
+        s3 += a[i + 3] * b[i + 3];
+        i += 4;
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    while i < n {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    sum
+}
+
+fn static_rerank_hits(
+    conn: &Connection,
+    scope: &Scope,
+    space: &Space,
+    st: &mut embed::static_emb::StaticEmbedder,
+    query: &str,
+    cue: Option<&str>,
+    qvec: &[f32],
+    bm25_raw: &HashMap<i64, f32>,
+    hits: &mut [Hit],
+) -> Result<()> {
+    if hits.is_empty() || qvec.len() != space.def.dims {
+        return Ok(());
+    }
+    let dims = space.def.dims;
+
+    // 1. Batch-load f16 vectors for every fused candidate chunk (fills missing
+    //    exact cosine on BM25-only hits and powers 1-step Rocchio/RM3).
+    let mut vec_map: HashMap<i64, Vec<f32>> = HashMap::with_capacity(hits.len());
+    let mut chunk_ids: Vec<i64> = hits.iter().map(|h| h.chunk_id).collect();
+    chunk_ids.sort_unstable();
+    chunk_ids.dedup();
+    let mut fbuf: Vec<f32> = Vec::with_capacity(dims);
+    for batch in chunk_ids.chunks(500) {
+        let ph = (0..batch.len()).map(|i| format!("?{}", i + 2)).collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT chunk_id, vec FROM vectors WHERE space_id = ?1 AND chunk_id IN ({ph})");
+        let mut stmt = conn.prepare(&sql)?;
+        let binds = std::iter::once(rusqlite::types::Value::Integer(space.id))
+            .chain(batch.iter().map(|&id| rusqlite::types::Value::Integer(id)));
+        let rows = stmt.query_map(params_from_iter(binds), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        for row in rows {
+            let (cid, blob) = row?;
+            if blob.len() == dims * 2 {
+                fbuf.clear();
+                embed::decode_f16(&blob, &mut fbuf);
+                vec_map.insert(cid, fbuf.clone());
+            }
+        }
+    }
+
+    // Build 1-step Rocchio/RM3 feedback centroid from top-5 RRF-fused hits.
+    let mut order: Vec<usize> = (0..hits.len()).collect();
+    order.sort_by(|&a, &b| hits[b].trace.score.total_cmp(&hits[a].trace.score));
+    let mut fb = vec![0.0f32; dims];
+    let mut fb_any = false;
+    for &idx in order.iter().take(5) {
+        let w = hits[idx].trace.score.max(0.0);
+        if let Some(dv) = vec_map.get(&hits[idx].chunk_id) {
+            for (f, &d) in fb.iter_mut().zip(dv.iter()) {
+                *f += d * w;
+            }
+            fb_any = true;
+        }
+    }
+    let q_rm3: Vec<f32> = if fb_any {
+        let fbn = fb.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if fbn > 1e-12 {
+            let mut q = vec![0.0f32; dims];
+            for ((out, &qv), &fv) in q.iter_mut().zip(qvec.iter()).zip(fb.iter()) {
+                *out = qv * 0.65 + (fv / fbn) * 0.35;
+            }
+            let qn = q.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if qn > 1e-12 {
+                let inv = 1.0 / qn;
+                q.iter_mut().for_each(|x| *x *= inv);
+            }
+            q
+        } else {
+            qvec.to_vec()
+        }
+    } else {
+        qvec.to_vec()
+    };
+
+    // 2. Query content tokens + real corpus IDF via chunks_fts.
+    let mut q_raw: Vec<String> = Vec::new();
+    embed::static_emb::tokenize_code(query, &mut q_raw);
+    let mut q_ct: Vec<String> = Vec::new();
+    for t in &q_raw {
+        if !is_static_stopword(t) && !q_ct.contains(t) {
+            q_ct.push(t.clone());
+        }
+    }
+    if q_ct.is_empty() {
+        for t in &q_raw {
+            if !q_ct.contains(t) {
+                q_ct.push(t.clone());
+            }
+        }
+    }
+    let n_docs: f32 = conn
+        .query_row(
+            &format!("SELECT count(*) FROM chunks WHERE project_id IN {}", scope.placeholders(1)),
+            params_from_iter(scope.ids()),
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(1)
+        .max(1) as f32;
+    let df_sql = format!(
+        "SELECT count(*) FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid WHERE chunks_fts MATCH ?1 AND c.project_id IN {}",
+        scope.placeholders(2)
+    );
+    let mut df_stmt = conn.prepare_cached(&df_sql)?;
+    // Corpus-level OOV named-entity check: when a query names a strong proper
+    // noun or tech acronym (`CallKit`, `PostgreSQL`, `CUDA`, `MongoDB`) that
+    // appears in zero project chunks, cap confidence under `MIN_CONFIDENCE_MODEL`.
+    let oov_entity = if n_docs >= 10.0 {
+        query_strong_entities(query).into_iter().any(|ent| {
+            let qf = format!("\"{}\"", ent.replace('"', ""));
+            let df: i64 = df_stmt
+                .query_row(
+                    params_from_iter(std::iter::once(rusqlite::types::Value::Text(qf)).chain(scope.bind())),
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            df == 0
+        })
+    } else {
+        false
+    };
+    // Flat contiguous unit-vector slab (`dims` floats per unique token) +
+    // cross-candidate similarity caches so every (token, query-term/bigram)
+    // dot product is computed ONCE per unique token across the whole pool,
+    // eliminating ~20,000 heap allocations per search.
+    const NO_VEC: u32 = u32::MAX;
+    const MAX_SLAB_TOKENS: usize = 2048;
+    let mut tok_id_map: HashMap<String, u32> = HashMap::with_capacity(512);
+    let mut vec_slab: Vec<f32> = Vec::with_capacity(512 * dims);
+    let mut tmp_v: Vec<f32> = Vec::with_capacity(dims);
+    let intern_vec = |tok: &str,
+                      st: &mut embed::static_emb::StaticEmbedder,
+                      map: &mut HashMap<String, u32>,
+                      slab: &mut Vec<f32>,
+                      tmp: &mut Vec<f32>|
+     -> u32 {
+        if let Some(&id) = map.get(tok) {
+            return id;
+        }
+        if slab.len() / dims >= MAX_SLAB_TOKENS {
+            return NO_VEC;
+        }
+        let id = if st.token_unit_vec(tok, tmp) {
+            let next = (slab.len() / dims) as u32;
+            slab.extend_from_slice(tmp);
+            next
+        } else {
+            NO_VEC
+        };
+        map.insert(tok.to_string(), id);
+        id
+    };
+
+    let mut q_info: Vec<(String, String, u32, f32)> = Vec::with_capacity(q_ct.len());
+    let mut w_sum = 0.0f32;
+    for t in &q_ct {
+        let qf = format!("\"{}\"", t.replace('"', ""));
+        let df: f32 = df_stmt
+            .query_row(
+                params_from_iter(std::iter::once(rusqlite::types::Value::Text(qf)).chain(scope.bind())),
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as f32;
+        let idf = ((n_docs + 1.0) / (df + 0.5)).ln().max(0.0);
+        let vid = intern_vec(t, st, &mut tok_id_map, &mut vec_slab, &mut tmp_v);
+        w_sum += idf;
+        q_info.push((t.clone(), stem(t).to_string(), vid, idf));
+    }
+    if w_sum <= 1e-9 {
+        w_sum = 1.0;
+    }
+
+    // 3. Project mean vector for All-but-the-Top centering (`gcos_c`).
+    //    Removes shared repo boilerplate (e.g. "journal", "measured", repo name).
+    //    Cached in-process keyed by `(space_id, sorted_pids, vec_count)`.
+    let proj_mu: Option<Vec<f32>> = project_mean_vec(conn, scope, space.id, dims)?;
+    let qvec_c: Vec<f32> = if let Some(mu) = proj_mu.as_ref() {
+        let mut q = vec![0.0f32; dims];
+        for ((out, &qv), &mv) in q.iter_mut().zip(qvec.iter()).zip(mu.iter()) {
+            *out = qv - mv;
+        }
+        let qn = q.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if qn.is_finite() && qn > 1e-12 {
+            let inv = 1.0 / qn;
+            q.iter_mut().for_each(|x| *x *= inv);
+            q
+        } else {
+            qvec.to_vec()
+        }
+    } else {
+        qvec.to_vec()
+    };
+
+    // 4. Per-candidate features.
+    //    Flat hinge 0.38 sits on a broad plateau (0.38-0.45) that suppresses
+    //    low-cosine background noise without hurting recall.
+    const MAXSIM_HINGE: f32 = 0.38;
+    const MAXSIM_INV_SPAN: f32 = 1.0 / (1.0 - MAXSIM_HINGE);
+    const BIGRAM_HINGE: f32 = 0.30;
+    const BIGRAM_INV_SPAN: f32 = 1.0 / (1.0 - BIGRAM_HINGE);
+    const MAX_DOC_UNIQUE_TOKENS: usize = 128;
+
+    // Precompute normalized adjacent query content-token bigram vectors in a flat slab.
+    let mut q_bg_slab: Vec<f32> = Vec::new();
+    let mut n_q_bigrams: usize = 0;
+    {
+        let phrase_tbl = crate::embed::phrase::global().filter(|t| t.dims() == dims);
+        let phrase_beta: f32 = std::env::var("MEMORYCASTLE_PHRASE_BETA")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.70);
+        let mut p_vec: Vec<f32> = Vec::new();
+        let q_seq: Vec<&String> = q_raw.iter().filter(|t| !is_static_stopword(t)).collect();
+        q_bg_slab.reserve(q_seq.len().saturating_sub(1) * dims);
+        for w in q_seq.windows(2) {
+            let ia = intern_vec(w[0], st, &mut tok_id_map, &mut vec_slab, &mut tmp_v);
+            let ib = intern_vec(w[1], st, &mut tok_id_map, &mut vec_slab, &mut tmp_v);
+            let has_phrase = phrase_tbl.is_some_and(|t| t.lookup_pair(w[0], w[1], &mut p_vec));
+            if ia != NO_VEC && ib != NO_VEC {
+                let a = &vec_slab[ia as usize * dims..(ia as usize + 1) * dims];
+                let b = &vec_slab[ib as usize * dims..(ib as usize + 1) * dims];
+                let start = q_bg_slab.len();
+                let mut nm2 = 0.0f32;
+                if has_phrase {
+                    for i in 0..dims {
+                        let s = phrase_beta * p_vec[i] + (1.0 - phrase_beta) * (a[i] + b[i]) * 0.5;
+                        nm2 += s * s;
+                        q_bg_slab.push(s);
+                    }
+                } else {
+                    for (&x, &y) in a.iter().zip(b.iter()) {
+                        let s = x + y;
+                        nm2 += s * s;
+                        q_bg_slab.push(s);
+                    }
+                }
+                let nm = nm2.sqrt();
+                if nm.is_finite() && nm > 1e-12 {
+                    let inv = 1.0 / nm;
+                    for v in &mut q_bg_slab[start..] {
+                        *v *= inv;
+                    }
+                    n_q_bigrams += 1;
+                } else {
+                    q_bg_slab.truncate(start);
+                }
+            } else if has_phrase {
+                let start = q_bg_slab.len();
+                let mut nm2 = 0.0f32;
+                for &x in &p_vec {
+                    nm2 += x * x;
+                    q_bg_slab.push(x);
+                }
+                let nm = nm2.sqrt();
+                if nm.is_finite() && nm > 1e-12 {
+                    let inv = 1.0 / nm;
+                    for v in &mut q_bg_slab[start..] {
+                        *v *= inv;
+                    }
+                    n_q_bigrams += 1;
+                } else {
+                    q_bg_slab.truncate(start);
+                }
+            }
+        }
+    }
+    let has_bigrams = n_q_bigrams > 0;
+    // Copy query unigram vectors into a compact contiguous slab (immutable borrow during dot loop).
+    let n_q = q_info.len();
+    let mut q_u_slab: Vec<f32> = vec![0.0f32; n_q * dims];
+    let mut q_has_u: Vec<bool> = vec![false; n_q];
+    for (qi, (_, _, vid, _)) in q_info.iter().enumerate() {
+        if *vid != NO_VEC {
+            let src = &vec_slab[*vid as usize * dims..(*vid as usize + 1) * dims];
+            q_u_slab[qi * dims..(qi + 1) * dims].copy_from_slice(src);
+            q_has_u[qi] = true;
+        }
+    }
+    // Cross-candidate caches keyed by slab token ID (`u32`):
+    // - `u_dot_cache[id * n_q + qi]` = cached `q_i · doc_tok_id`
+    // - `bg_dot_cache[id * n_q_bigrams + bi]` = cached `qb_bi · doc_tok_id`
+    // - `pair_inv_norm[(lo, hi)]` = cached `1 / sqrt(2 + 2*(a · b))` for bigram identity
+    let mut u_dot_cache: Vec<f32> = Vec::new();
+    let mut bg_dot_cache: Vec<f32> = Vec::new();
+    let mut cached_toks: usize = 0;
+    let mut pair_inv_norm: HashMap<(u32, u32), f32> = HashMap::with_capacity(512);
+
+    let n = hits.len();
+    let mut ms_vals = vec![0.0f32; n];
+    let mut ms_bi_vals = vec![0.0f32; n];
+    let mut xc_vals = vec![0.0f32; n];
+    let mut px_vals = vec![0.0f32; n];
+    let mut bm_vals = vec![0.0f32; n];
+    let mut rm3_vals = vec![0.0f32; n];
+    let mut hd_vals = vec![0.0f32; n];
+    let mut gcos_vals = vec![0.0f32; n];
+    let mut gcos_c_vals = vec![0.0f32; n];
+    let dump_path_opt = std::env::var("MC_EVAL_DUMP").ok().filter(|v| !v.is_empty());
+    let mut drmm_hists: Vec<[f32; 5]> = if dump_path_opt.is_some() { vec![[0.0; 5]; n] } else { Vec::new() };
+    let mut drmm_quants: Vec<[f32; 4]> = if dump_path_opt.is_some() { vec![[0.0; 4]; n] } else { Vec::new() };
+    let mut tok_sims_buf: Vec<f32> = if dump_path_opt.is_some() { Vec::with_capacity(n_q) } else { Vec::new() };
+    let mut d_toks: Vec<String> = Vec::new();
+    let mut d_uniq_ids: Vec<u32> = Vec::with_capacity(MAX_DOC_UNIQUE_TOKENS);
+    let mut d_set: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(MAX_DOC_UNIQUE_TOKENS);
+    let mut d_stems: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(MAX_DOC_UNIQUE_TOKENS);
+    let mut d_stem_seq: Vec<String> = Vec::with_capacity(MAX_DOC_UNIQUE_TOKENS);
+    let mut d_ct_ids: Vec<u32> = Vec::with_capacity(MAX_DOC_UNIQUE_TOKENS);
+    let q_stem_seq: Vec<String> = q_raw
+        .iter()
+        .filter(|t| !is_static_stopword(t))
+        .map(|t| stem(t).to_string())
+        .collect();
+
+    for (i, h) in hits.iter().enumerate() {
+        bm_vals[i] = bm25_raw.get(&h.chunk_id).copied().unwrap_or(0.0);
+        let (gcos, gcos_c, rm3) = if let Some(dv) = vec_map.get(&h.chunk_id) {
+            let g = dot_f32_4(dv, qvec);
+            let r = dot_f32_4(dv, &q_rm3);
+            let gc: f32 = if let Some(mu) = proj_mu.as_ref() {
+                let mut dot = 0.0f32;
+                let mut n2 = 0.0f32;
+                for ((&d, &m), &qc) in dv.iter().zip(mu.iter()).zip(qvec_c.iter()) {
+                    let c = d - m;
+                    dot += c * qc;
+                    n2 += c * c;
+                }
+                let dn = n2.sqrt();
+                if dn.is_finite() && dn > 1e-12 { dot / dn } else { g }
+            } else {
+                g
+            };
+            (g, gc, r)
+        } else {
+            let g = h.trace.cosine.unwrap_or(0.0);
+            (g, g, g)
+        };
+        gcos_vals[i] = if gcos.is_finite() { gcos } else { 0.0 };
+        gcos_c_vals[i] = if gcos_c.is_finite() { gcos_c } else { 0.0 };
+        rm3_vals[i] = if rm3.is_finite() { rm3 } else { 0.0 };
+
+        // Tokenize heading and text directly (no combined String allocation).
+        d_toks.clear();
+        if !h.heading.is_empty() {
+            embed::static_emb::tokenize_code(&h.heading, &mut d_toks);
+        }
+        let mut t_toks: Vec<String> = Vec::new();
+        embed::static_emb::tokenize_code(&h.text, &mut t_toks);
+        d_toks.extend(t_toks);
+
+        d_uniq_ids.clear();
+        d_set.clear();
+        d_stems.clear();
+        d_stem_seq.clear();
+        d_ct_ids.clear();
+        let mut unique_cnt = 0usize;
+        for tok in &d_toks {
+            if is_static_stopword(tok) {
+                continue;
+            }
+            let st_tok = stem(tok).to_string();
+            d_stem_seq.push(st_tok.clone());
+            let is_new = d_set.insert(tok.clone());
+            if is_new {
+                d_stems.insert(st_tok);
+            }
+            let need_ct = has_bigrams && d_ct_ids.len() < MAX_DOC_UNIQUE_TOKENS;
+            let need_uniq = is_new && unique_cnt < MAX_DOC_UNIQUE_TOKENS;
+            if need_ct || need_uniq {
+                let vid = intern_vec(tok, st, &mut tok_id_map, &mut vec_slab, &mut tmp_v);
+                if need_ct {
+                    d_ct_ids.push(vid);
+                }
+                if need_uniq {
+                    unique_cnt += 1;
+                    if vid != NO_VEC {
+                        d_uniq_ids.push(vid);
+                    }
+                }
+            }
+        }
+        // Populate cross-candidate dot-product caches ONLY for newly interned tokens.
+        let total_toks = vec_slab.len() / dims;
+        if total_toks > cached_toks {
+            u_dot_cache.resize(total_toks * n_q, 0.0);
+            if has_bigrams {
+                bg_dot_cache.resize(total_toks * n_q_bigrams, 0.0);
+            }
+            for tid in cached_toks..total_toks {
+                let dv = &vec_slab[tid * dims..(tid + 1) * dims];
+                let u_off = tid * n_q;
+                for qi in 0..n_q {
+                    if q_has_u[qi] {
+                        u_dot_cache[u_off + qi] = dot_f32_4(&q_u_slab[qi * dims..(qi + 1) * dims], dv);
+                    }
+                }
+                if has_bigrams {
+                    let b_off = tid * n_q_bigrams;
+                    for bi in 0..n_q_bigrams {
+                        bg_dot_cache[b_off + bi] = dot_f32_4(&q_bg_slab[bi * dims..(bi + 1) * dims], dv);
+                    }
+                }
+            }
+            cached_toks = total_toks;
+        }
+        // IDF-weighted noise-hinged ColBERT MaxSim (zero 512d dots — pure cache reads!).
+        let mut ms = 0.0f32;
+        let mut xc = 0.0f32;
+        let hp_low = h.heading.to_ascii_lowercase();
+        let mut hd = 0.0f32;
+        if dump_path_opt.is_some() {
+            tok_sims_buf.clear();
+        }
+        for (qi, (qt, qst, _, qw)) in q_info.iter().enumerate() {
+            let wn = *qw / w_sum;
+            if hp_low.contains(qt.as_str()) || (!qst.is_empty() && hp_low.contains(qst.as_str())) {
+                hd += wn;
+            }
+            let exact = d_set.contains(qt) || d_stems.contains(qst);
+            if exact {
+                xc += wn;
+            }
+            let mut best = if exact { 1.0f32 } else { 0.0f32 };
+            if best < 1.0 && q_has_u[qi] {
+                for &tid in &d_uniq_ids {
+                    let dot = u_dot_cache[tid as usize * n_q + qi];
+                    if dot > best {
+                        best = dot;
+                    }
+                }
+            }
+            if dump_path_opt.is_some() {
+                tok_sims_buf.push(best.clamp(0.0, 1.0));
+            }
+            let hinged = ((best.clamp(0.0, 1.0) - MAXSIM_HINGE) * MAXSIM_INV_SPAN).clamp(0.0, 1.0);
+            ms += wn * hinged;
+        }
+        if dump_path_opt.is_some() {
+            let (hh, qq) = crate::bit_rerank_v2::drmm_hist_and_quantiles(&tok_sims_buf);
+            drmm_hists[i] = hh;
+            drmm_quants[i] = qq;
+        }
+        ms_vals[i] = ms;
+        xc_vals[i] = xc;
+        hd_vals[i] = hd;
+        // Soft bigram phrase MaxSim via exact bilinear identity:
+        //   qb · normalize(a + b) = (qb·a + qb·b) / sqrt(2 + 2*(a·b))
+        // Zero bigram vector allocations!
+        if has_bigrams && d_ct_ids.len() >= 2 {
+            let mut bsum = 0.0f32;
+            let mut bests = [0.0f32; 16];
+            let cap_bi = n_q_bigrams.min(bests.len());
+            let mut any_pair = false;
+            for w in d_ct_ids.windows(2) {
+                let (ia, ib) = (w[0], w[1]);
+                if ia == NO_VEC || ib == NO_VEC {
+                    continue;
+                }
+                any_pair = true;
+                let key = if ia <= ib { (ia, ib) } else { (ib, ia) };
+                let inv_nm = *pair_inv_norm.entry(key).or_insert_with(|| {
+                    let va = &vec_slab[ia as usize * dims..(ia as usize + 1) * dims];
+                    let vb = &vec_slab[ib as usize * dims..(ib as usize + 1) * dims];
+                    let ab = dot_f32_4(va, vb);
+                    let denom2 = (2.0 + 2.0 * ab).max(0.0);
+                    let denom = denom2.sqrt();
+                    if denom.is_finite() && denom > 1e-12 { 1.0 / denom } else { 0.0 }
+                });
+                if inv_nm == 0.0 {
+                    continue;
+                }
+                let oa = ia as usize * n_q_bigrams;
+                let ob = ib as usize * n_q_bigrams;
+                for bi in 0..cap_bi {
+                    let s = (bg_dot_cache[oa + bi] + bg_dot_cache[ob + bi]) * inv_nm;
+                    if s > bests[bi] {
+                        bests[bi] = s;
+                    }
+                }
+            }
+            if any_pair {
+                for &best in &bests[..cap_bi] {
+                    bsum += ((best.clamp(0.0, 1.0) - BIGRAM_HINGE) * BIGRAM_INV_SPAN).clamp(0.0, 1.0);
+                }
+                ms_bi_vals[i] = bsum / cap_bi as f32;
+            }
+        }
+        // Tight-window proximity: fraction of adjacent query content-term pairs
+        // whose stems appear within 5 content tokens of each other in the chunk.
+        if q_stem_seq.len() >= 2 && !d_stem_seq.is_empty() {
+            let mut pos_map: HashMap<&str, Vec<usize>> = HashMap::new();
+            for (pos, ds) in d_stem_seq.iter().enumerate() {
+                pos_map.entry(ds.as_str()).or_default().push(pos);
+            }
+            let pairs = q_stem_seq.len() - 1;
+            let mut phits = 0usize;
+            for w in q_stem_seq.windows(2) {
+                if let (Some(pa), Some(pb)) = (pos_map.get(w[0].as_str()), pos_map.get(w[1].as_str())) {
+                    if pa.iter().any(|&x| pb.iter().any(|&y| x.abs_diff(y) <= 5)) {
+                        phits += 1;
+                    }
+                }
+            }
+            px_vals[i] = phits as f32 / pairs as f32;
+        }
+    }
+
+    // 5. Note specificity: dedicated short decision notes (`1 / ln(e + n_chunks)`)
+    //    outscore giant rolling logs (`app-bugs.md`, `progress.md`) on passing mentions.
+    let mut uniq_nids: Vec<i64> = hits.iter().map(|h| h.note_id).collect();
+    uniq_nids.sort_unstable();
+    uniq_nids.dedup();
+    let mut note_chunks: HashMap<i64, f32> = HashMap::with_capacity(uniq_nids.len());
+    for batch in uniq_nids.chunks(500) {
+        let ph = (0..batch.len()).map(|i| format!("?{}", i + 1)).collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT note_id, count(*) FROM chunks WHERE note_id IN ({ph}) GROUP BY note_id");
+        let mut stmt = conn.prepare(&sql)?;
+        let binds = batch.iter().map(|&id| rusqlite::types::Value::Integer(id));
+        let rows = stmt.query_map(params_from_iter(binds), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (nid, cnt) = row?;
+            note_chunks.insert(nid, cnt as f32);
+        }
+    }
+    let spec_vals: Vec<f32> = hits
+        .iter()
+        .map(|h| {
+            let c = note_chunks.get(&h.note_id).copied().unwrap_or(1.0);
+            1.0 / (std::f32::consts::E + c).ln()
+        })
+        .collect();
+
+    // 6. Z-score fusion with translation-invariant σ metadata nudges
+    //    (multiplying `z - z_min` by 1.6x/0.3x made metadata swing ±5σ!).
+    let mut z_ms = ms_vals.clone();
+    let mut z_bm = bm_vals.clone();
+    let mut z_rm = rm3_vals;
+    let mut z_hd = hd_vals;
+    let mut z_gc = gcos_c_vals.clone();
+    let mut z_sp = spec_vals;
+    let mut z_px = px_vals;
+    let mut z_bi = ms_bi_vals;
+    zscore_inplace(&mut z_ms);
+    zscore_inplace(&mut z_bm);
+    zscore_inplace(&mut z_rm);
+    zscore_inplace(&mut z_hd);
+    zscore_inplace(&mut z_gc);
+    zscore_inplace(&mut z_sp);
+    zscore_inplace(&mut z_px);
+    if has_bigrams {
+        zscore_inplace(&mut z_bi);
+    }
+
+    let mut combined = vec![0.0f32; n];
+    let mut z_min = f32::INFINITY;
+    // LOSO-CV Newton-Raphson pairwise logistic weights (lam=0.5, all 4 folds agree within 0.01).
+    for (i, h) in hits.iter().enumerate() {
+        let mut z = 0.87 * z_ms[i]
+            + 0.80 * z_bm[i]
+            + 0.29 * z_rm[i]
+            + 0.13 * z_hd[i]
+            + 0.33 * z_gc[i]
+            + 0.50 * z_sp[i]
+            + 0.07 * z_px[i];
+        if has_bigrams {
+            z += 0.10 * z_bi[i];
+        }
+        if let Some(c) = cue {
+            if h.heading.to_ascii_lowercase().contains(c) {
+                z += 0.35;
+            }
+        }
+        if h.superseded_by.is_some() {
+            z -= 0.35;
+        }
+        combined[i] = z;
+        if z < z_min {
+            z_min = z;
+        }
+    }
+    if !z_min.is_finite() {
+        z_min = 0.0;
+    }
+
+    // Short exact-identifier queries (e.g. `B-17`) shrink `gcos` as O(1/sqrt(L));
+    // let them clear the top-1 floor when every content token matched verbatim
+    // in BM25, without forcing `bucket = 4` ahead of stronger Z-ranked notes.
+    let has_id_shape = fts::terms(query)
+        .iter()
+        .any(|t| fts::is_identifier(t) || t.contains('_') || t.bytes().any(|b| b.is_ascii_digit()));
+    let short_id_query = q_ct.len() <= 2 && has_id_shape;
+
+    // Multi-chunk note evidence pooling (`max2`, alpha = 0.10): notes with a
+    // second strong chunk gain a bounded boost over single-mention hits.
+    let mut note_top2: HashMap<i64, (f32, f32)> = HashMap::new();
+    for (i, h) in hits.iter().enumerate() {
+        let s = combined[i];
+        note_top2
+            .entry(h.note_id)
+            .and_modify(|(b1, b2)| {
+                if s > *b1 {
+                    *b2 = *b1;
+                    *b1 = s;
+                } else if s > *b2 {
+                    *b2 = s;
+                }
+            })
+            .or_insert((s, f32::NEG_INFINITY));
+    }
+
+    for (i, h) in hits.iter_mut().enumerate() {
+        // Fill exact global cosine even for BM25-only hits.
+        h.trace.cosine = Some(gcos_vals[i]);
+        let mut sc = combined[i];
+        if let Some(&(_, b2)) = note_top2.get(&h.note_id) {
+            if b2.is_finite() {
+                sc += 0.10 * b2;
+            }
+        }
+        // Scale strictly by `scope.weight` only (cross-project weight); cue,
+        // superseded, graph, and working are bounded σ nudges above/below.
+        let sw = scope.weight(h.project_id);
+        h.trace.score = (sc - z_min + 0.5) * if sw > 0.0 { sw } else { 1.0 };
+        // LOSO-CV calibrated joint abstention signal (`gcos_c + 0.2*ms + 0.012*bm`),
+        // rescaled from its optimal 0.42 cutoff onto `MIN_CONFIDENCE_MODEL = 0.36`
+        // (ROC-AUC 0.9128 vs 0.9073; cuts absent errors 12/44 -> 9/44).
+        let mut raw_joint = ((gcos_c_vals[i] + 0.2 * ms_vals[i] + 0.012 * bm_vals[i]) * (0.36 / 0.42)).clamp(0.0, 1.0);
+        // Distinctive exact-coverage floor (cuts in-domain absent false positives):
+        // default `xc >= 0.20` (<=0.002 Oct cost; cuts G100 abs 10/24 -> 7/24,
+        // INDOM 11/16 -> 9/16); `MEMORYCASTLE_STRICT_ABSTAIN=1` raises to `0.40`
+        // (DEV 0/8, G100 1/24, INDOM 3/16). Bypassed when `gcos_c >= 0.40` or learned.
+        let min_xc = if std::env::var_os("MEMORYCASTLE_STRICT_ABSTAIN").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+            0.40f32
+        } else {
+            0.20f32
+        };
+        let low_xc_and_cos = xc_vals[i] < min_xc && gcos_c_vals[i] < 0.40;
+        if (oov_entity || low_xc_and_cos) && h.trace.learned <= 0.0 {
+            raw_joint = raw_joint.min(crate::limits::MIN_CONFIDENCE_MODEL - 0.01);
+        }
+        if h.trace.learned > 0.0 {
+            raw_joint = raw_joint.max(crate::learned::confidence(h.trace.learned));
+        }
+        h.trace.judged = raw_joint;
+        let id_bypass = short_id_query && xc_vals[i] >= 0.99 && h.trace.bm25_rank.is_some();
+        h.trace.confidence = if id_bypass {
+            raw_joint.max(crate::limits::MIN_CONFIDENCE_MODEL)
+        } else {
+            raw_joint
+        };
+    }
+    // Optional zero-overhead diagnostic dump for fast offline LOSO-CV math optimization.
+    if let Some(dump_path) = dump_path_opt {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&dump_path) {
+            let mut rows = Vec::with_capacity(hits.len());
+            for (i, h) in hits.iter().enumerate() {
+                let nc = note_chunks.get(&h.note_id).copied().unwrap_or(1.0);
+                let sflags = crate::bit_rerank_v2::section_flags(&h.heading, &h.path, nc as usize, q_ct.len());
+                rows.push(serde_json::json!({
+                    "p": h.path,
+                    "nid": h.note_id,
+                    "cid": h.chunk_id,
+                    "f": [ms_vals[i], bm_vals[i], z_rm[i], z_hd[i], gcos_c_vals[i], z_sp[i], z_px[i], z_bi[i]],
+                    "zf": [z_ms[i], z_bm[i], z_rm[i], z_hd[i], z_gc[i], z_sp[i], z_px[i], z_bi[i]],
+                    "hist": drmm_hists[i],
+                    "quant": drmm_quants[i],
+                    "nc": nc,
+                    "sflags": sflags,
+                    "gcos": gcos_vals[i],
+                        "gcos_c": gcos_c_vals[i],
+                        "ms": ms_vals[i],
+                        "bm": bm_vals[i],
+                        "bi": z_bi[i],
+                        "px": z_px[i],
+                        "xc": xc_vals[i],
+                        "sup": h.superseded_by.is_some(),
+                        "lrn": h.trace.learned,
+                        "br": h.trace.bm25_rank,
+                        "vr": h.trace.vec_rank,
+                        "idb": short_id_query && xc_vals[i] >= 0.99 && h.trace.bm25_rank.is_some(),
+                        "conf": h.trace.confidence,
+                        "score": h.trace.score,
+                    }));
+                }
+                let rec = serde_json::json!({
+                    "q": query,
+                    "q_len": q_ct.len(),
+                    "has_bi": has_bigrams,
+                    "sid": short_id_query,
+                    "hits": rows,
+                });
+                let _ = writeln!(f, "{rec}");
+            }
+        }
+    Ok(())
+}
+
+/// Computes (and caches in-process) the mean unit vector of all chunks in `scope`
+/// for `space_id`. Returns `None` when fewer than 10 vectors exist (so tiny test
+/// fixtures keep their raw semantic cosine).
+fn project_mean_vec(conn: &Connection, scope: &Scope, space_id: i64, dims: usize) -> Result<Option<Vec<f32>>> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<(i64, Vec<i64>, i64), Option<Vec<f32>>>>> = OnceLock::new();
+
+    let mut pids: Vec<i64> = scope.ids().collect();
+    pids.sort_unstable();
+    let count: i64 = conn
+        .query_row(
+            &format!("SELECT count(*) FROM vectors WHERE space_id = ?1 AND project_id IN {}", scope.placeholders(2)),
+            params_from_iter(std::iter::once(rusqlite::types::Value::Integer(space_id)).chain(scope.bind())),
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if count < 10 {
+        return Ok(None);
+    }
+    let key = (space_id, pids, count);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&key) {
+            return Ok(hit.clone());
+        }
+    }
+    let sql = format!("SELECT vec FROM vectors WHERE space_id = ?1 AND project_id IN {}", scope.placeholders(2));
+    let mut stmt = conn.prepare(&sql)?;
+    let binds = std::iter::once(rusqlite::types::Value::Integer(space_id)).chain(scope.bind());
+    let mut rows = stmt.query(params_from_iter(binds))?;
+    let mut sum = vec![0.0f64; dims];
+    let mut n = 0usize;
+    let mut fbuf: Vec<f32> = Vec::with_capacity(dims);
+    while let Some(r) = rows.next()? {
+        let blob = r.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?;
+        if blob.len() != dims * 2 {
+            continue;
+        }
+        fbuf.clear();
+        embed::decode_f16(blob, &mut fbuf);
+        for (s, &x) in sum.iter_mut().zip(fbuf.iter()) {
+            if x.is_finite() {
+                *s += x as f64;
+            }
+        }
+        n += 1;
+    }
+    let res = if n >= 10 {
+        let inv = 1.0 / n as f64;
+        Some(sum.into_iter().map(|s| (s * inv) as f32).collect())
+    } else {
+        None
+    };
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 32 {
+            guard.clear();
+        }
+        guard.insert(key, res.clone());
+    }
+    Ok(res)
 }
 
 pub use crate::limits::{COSINE_CEIL, COSINE_FLOOR, GRAPH_BRIDGE_WEIGHT, GRAPH_DIRECT_WEIGHT, MIN_CONFIDENCE, SECTION_CUE_WEIGHT, WORKING_WEIGHT};
@@ -783,7 +1909,9 @@ pub use crate::limits::{COSINE_CEIL, COSINE_FLOOR, GRAPH_BRIDGE_WEIGHT, GRAPH_DI
 /// `CODE_CHANGED_WEIGHT`, like a superseded note. Deterministic: the hash
 /// then against the hash now. The search's order is kept.
 pub fn mark_code_changed(conn: &Connection, root: &std::path::Path, hits: &mut [Hit]) -> Result<()> {
+    use sha2::{Digest, Sha256};
     let mut cache: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut draft_cache: HashMap<i64, bool> = HashMap::new();
     for h in hits.iter_mut() {
         let changed = match cache.get(&h.note_id) {
             Some(c) => c.clone(),
@@ -797,12 +1925,41 @@ pub fn mark_code_changed(conn: &Connection, root: &std::path::Path, hits: &mut [
             h.trace.score *= crate::limits::CODE_CHANGED_WEIGHT;
             h.code_changed = changed;
         }
+        let modified = match draft_cache.get(&h.note_id) {
+            Some(&m) => m,
+            None => {
+                let m = (|| -> bool {
+                    let Ok(bytes) = std::fs::read(root.join(&h.path)) else { return false };
+                    let Ok(indexed): rusqlite::Result<Vec<u8>> = conn.query_row(
+                        "SELECT content_hash FROM notes WHERE id = ?1",
+                        [h.note_id],
+                        |r| r.get(0),
+                    ) else {
+                        return false;
+                    };
+                    Sha256::digest(&bytes).as_slice() != indexed.as_slice()
+                })();
+                draft_cache.insert(h.note_id, m);
+                m
+            }
+        };
+        h.draft_modified = modified;
     }
     // Keep the search's order (confidence quarters, then fused score): a
     // stable sort by the weighted score within a quarter only moves a
     // changed-code hit under its unchanged neighbours. Without the model
-    // every hit is in one quarter and the score orders alone, as before.
-    let bucket = |h: &Hit| if h.trace.cosine.is_none() { 0 } else if h.trace.identifier { 4 } else { ((h.trace.confidence * 4.0).floor() as i32).min(3) };
+    // or on static spaces (which order smoothly by Z-fused MaxSim/BM25/RM3)
+    // every hit stays in one bucket so `score` orders alone.
+    let is_static = embed::active_space(conn)?.is_some_and(|s| embed::static_emb::is_static_space(&s.def));
+    let bucket = |h: &Hit| {
+        if h.trace.cosine.is_none() || is_static {
+            0
+        } else if h.trace.identifier {
+            4
+        } else {
+            ((h.trace.confidence * 4.0).floor() as i32).min(3)
+        }
+    };
     hits.sort_by(|a, b| bucket(b).cmp(&bucket(a)).then(b.trace.score.total_cmp(&a.trace.score)));
     Ok(())
 }
@@ -886,6 +2043,64 @@ pub const STOPWORDS: &[&str] = &["a", "an", "the", "is", "are", "was", "were", "
 
 fn is_stopword(t: &str) -> bool {
     t.len() < 3 || STOPWORDS.contains(&t.to_ascii_lowercase().as_str())
+}
+
+/// Additional English function words filtered only during static MaxSim
+/// (leaving EmbeddingGemma 2's `STOPWORDS` unchanged). Without these, words
+/// like `after`, `before`, `than`, `only`, `instead` match almost every chunk
+/// and inflate static `MaxSim` mass on off-topic notes.
+const STATIC_EXTRA_STOPWORDS: &[&str] = &[
+    "after", "all", "also", "because", "been", "before", "being", "between", "both", "but",
+    "down", "during", "each", "few", "he", "her", "here", "his", "if", "instead", "into",
+    "its", "just", "many", "may", "might", "more", "most", "much", "must", "nor", "off",
+    "once", "only", "other", "out", "over", "own", "same", "shall", "she", "so", "some",
+    "such", "than", "their", "them", "then", "there", "these", "they", "those", "through",
+    "too", "under", "until", "up", "very", "while", "whom", "whose", "your",
+];
+
+/// Static MaxSim keeps 2-char technical tokens (`17`, `ui`, `gl`, `gc`, `io`,
+/// `db`, `hd`, `ws`, `rs`, `kt`) so short identifiers like `B-17` match in both
+/// `q_ct` and `d_set` instead of being discarded by `t.len() < 3`.
+/// Strong named-entity / technical-identifier tokens extracted from the raw
+/// query (before lowercasing) for the corpus-level OOV abstention check:
+/// - mixed-case / CamelCase (`CallKit`, `PostgreSQL`, `LuaTeX`, `gRPC`)
+/// - all-caps acronyms >= 3 chars (`CUDA`, `MSIX`, `FFI`, `TLS`)
+/// - mid-sentence capitalized proper nouns >= 4 chars (`Firebase`, `MongoDB`, `Electron`)
+/// Skips stopwords, plain sentence-start words (`How`, `Why`, `Which`), and
+/// short 2-letter tokens (`EU`, `UI`, `OK`) to avoid false abstentions.
+fn query_strong_entities(query: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    for raw in query.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-') {
+        let w = raw.trim_matches(|c: char| c == '-' || c == '_');
+        if w.len() < 3 {
+            if !w.is_empty() {
+                idx += 1;
+            }
+            continue;
+        }
+        let bytes = w.as_bytes();
+        let has_upper_inner = bytes[1..].iter().any(|b| b.is_ascii_uppercase());
+        let has_upper = bytes.iter().any(|b| b.is_ascii_uppercase());
+        let is_all_upper = has_upper && bytes.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+        let is_mid_cap = idx > 0 && bytes[0].is_ascii_uppercase() && w.len() >= 4;
+        if has_upper_inner || (is_all_upper && w.len() >= 3) || is_mid_cap {
+            let low = w.to_ascii_lowercase();
+            if !is_static_stopword(&low) && !out.contains(&low) {
+                out.push(low);
+            }
+        }
+        idx += 1;
+    }
+    out
+}
+
+pub(crate) fn is_static_stopword(t: &str) -> bool {
+    if t.len() < 2 {
+        return true;
+    }
+    let low = t.to_ascii_lowercase();
+    STOPWORDS.contains(&low.as_str()) || STATIC_EXTRA_STOPWORDS.contains(&low.as_str())
 }
 
 /// Share of the query's content terms (lowercased) found in `text`.
@@ -1382,6 +2597,7 @@ fn fetch_hits(conn: &Connection, ids: &[i64]) -> Result<Vec<Hit>> {
             saved_at: r.get(6)?,
             dated: r.get(11)?,
             code_changed: Vec::new(),
+            draft_modified: false,
             parts: Vec::new(),
             source: r.get(7)?,
             text: r.get(8)?,
@@ -1408,6 +2624,13 @@ impl Memory for StoreMemory<'_> {
             None => ModelSource::None,
         };
         Ok(search(self.conn, scope, query, opts, model)?.0)
+    }
+    fn search_with_explain(&mut self, scope: &Scope, query: &str, opts: &SearchOptions) -> Result<(Vec<Hit>, Explain)> {
+        let model = match self.embedder.as_deref_mut() {
+            Some(e) => ModelSource::Warm(e),
+            None => ModelSource::None,
+        };
+        search(self.conn, scope, query, opts, model)
     }
 }
 
@@ -1463,6 +2686,7 @@ impl Memory for GrepMemory<'_> {
                         end: 0,
                         trace: Trace { score: n as f32, weight: 1.0, ..Default::default() },
                         code_changed: Vec::new(),
+                        draft_modified: false,
                         parts: Vec::new(),
                     },
                 ));

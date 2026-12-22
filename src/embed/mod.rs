@@ -8,6 +8,8 @@ pub mod download;
 pub mod ort_rt;
 #[cfg(feature = "ort")]
 pub mod tokenizer;
+pub mod static_emb;
+pub mod phrase;
 
 use crate::{sys, Result};
 use half::f16;
@@ -18,6 +20,17 @@ use rusqlite::{params, Connection, OptionalExtension};
 pub trait Embedder {
     fn dims(&self) -> usize;
     fn embed(&mut self, texts: &[&str], out: &mut Vec<f32>) -> Result<()>;
+    /// Preferred batch size for offline indexing. Heavy CPU transformers should
+    /// stay at `1` (avoids padding waste & RSS spikes); lookup-table embedders
+    /// benefit from larger batches.
+    fn preferred_batch_size(&self) -> usize {
+        1
+    }
+    /// Returns `Some(self)` when backed by the mmap'd pure-Rust `StaticEmbedder`
+    /// so `search` can run token-level `MaxSim` without re-opening the file.
+    fn as_static(&mut self) -> Option<&mut static_emb::StaticEmbedder> {
+        None
+    }
 }
 
 /// What defines an embedding space. Any change is a new space, never a migration.
@@ -149,6 +162,27 @@ pub fn ensure_space(conn: &Connection, def: &SpaceDef) -> Result<Space> {
     insert_space(conn, def, "active")
 }
 
+/// Look up or insert a dedicated code-vector space (e.g. `runtime = "static"`)
+/// with `status = 'code'` so it coexists cleanly alongside an active journal-note
+/// embedding space (like EmbeddingGemma 2) without forcing a note reindex.
+pub fn ensure_code_space(conn: &Connection, def: &SpaceDef) -> Result<Space> {
+    let existing = conn
+        .query_row(
+            &format!(
+                "SELECT {SPACE_COLS} FROM spaces
+                 WHERE model = ?1 AND dims = ?2 AND precision = ?3 AND runtime = ?4
+                 ORDER BY id DESC LIMIT 1"
+            ),
+            params![def.model, def.dims as i64, def.precision, def.runtime],
+            row_to_space,
+        )
+        .optional()?;
+    if let Some(s) = existing {
+        return Ok(s);
+    }
+    insert_space(conn, def, "code")
+}
+
 /// f32 slice -> little-endian f16 bytes.
 pub fn encode_f16(v: &[f32], out: &mut Vec<u8>) {
     out.clear();
@@ -230,6 +264,9 @@ impl Embedder for HashEmbedder {
     fn dims(&self) -> usize {
         self.dims
     }
+    fn preferred_batch_size(&self) -> usize {
+        64
+    }
     fn embed(&mut self, texts: &[&str], out: &mut Vec<f32>) -> Result<()> {
         for t in texts {
             let start = out.len();
@@ -266,9 +303,24 @@ impl HashEmbedder {
     }
 }
 
-/// Opens the configured embedder. With the `ort` feature this downloads the
-/// model on first use; without it, meaning search is unavailable.
+/// True when an embedding runtime is usable in this process — either the
+/// compiled-in `ort` runtime or a configured pure-Rust `MCVEC1` static model.
+pub fn has_runtime() -> bool {
+    cfg!(feature = "ort") || static_emb::default_static_path().is_file()
+}
+
+/// Opens the configured embedder. Uses the pure-Rust `mmap`'d `MCVEC1` static
+/// embedder when `MEMORYCASTLE_STATIC_MODEL` is set, or automatically when
+/// `<data_dir>/models/static/static_vec.bin` exists on a build without `ort`.
+/// Otherwise, with the `ort` feature this opens EmbeddingGemma 2.
 pub fn open_default(quiet: bool) -> Result<Box<dyn Embedder>> {
+    let static_path = static_emb::default_static_path();
+    let prefer_static = std::env::var_os("MEMORYCASTLE_STATIC_MODEL").is_some()
+        || (!cfg!(feature = "ort") && static_path.is_file());
+    if prefer_static {
+        let e = static_emb::StaticEmbedder::open(&static_path)?;
+        return Ok(Box::new(e));
+    }
     #[cfg(feature = "ort")]
     {
         let e = ort_rt::OrtEmbedder::open(&SpaceDef::gemma2_default(), quiet)?;
@@ -277,11 +329,19 @@ pub fn open_default(quiet: bool) -> Result<Box<dyn Embedder>> {
     #[cfg(not(feature = "ort"))]
     {
         let _ = quiet;
-        Err("this build has no embedding runtime (built without the `ort` feature); keyword search only".into())
+        Err("this build has no embedding runtime (built without the `ort` feature); place static_vec.bin at <data_dir>/models/static/static_vec.bin or set MEMORYCASTLE_STATIC_MODEL".into())
     }
 }
 
 pub fn default_space_def() -> SpaceDef {
+    let static_path = static_emb::default_static_path();
+    let prefer_static = std::env::var_os("MEMORYCASTLE_STATIC_MODEL").is_some()
+        || (!cfg!(feature = "ort") && static_path.is_file());
+    if prefer_static {
+        if let Ok(e) = static_emb::StaticEmbedder::open(&static_path) {
+            return e.space_def();
+        }
+    }
     #[cfg(feature = "ort")]
     {
         SpaceDef::gemma2_default()

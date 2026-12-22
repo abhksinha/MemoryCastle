@@ -352,7 +352,7 @@ fn bit_prefilter_matches_exact_scan() {
     let mut e = HashEmbedder { dims: def.dims };
     for i in 0..120 {
         let body: String = (0..6).map(|j| format!("## S{j}\nsentence about topic {} and item {} with words {}.\n", i % 13, i * 7 % 31, (i + j) % 17)).collect();
-        save(&mut conn, &p, &format!("memorycastle/journal/2026-01-{:02}-n{i}.md", i % 28 + 1), &format!("# N{i}\nFiles: src/a.rs\n{body}"));
+        save(&mut conn, &p, &format!("memorycastle/journal/2026-01-{:02}-n{i}.md", i % 28 + 1), &format!("# N{i}\nFiles: src/a.rs\n\n## Decision\nKept decision {i}.\n{body}"));
     }
     store::embed_missing(&mut conn, &space, &mut e, Some(p.id)).unwrap();
     let n: i64 = conn.query_row("SELECT count(*) FROM vectors", [], |r| r.get(0)).unwrap();
@@ -380,7 +380,7 @@ fn bit_prefilter_matches_exact_scan() {
     // the prefilter must agree on the ones it keeps.
     assert!(compared >= 10 && agree * 5 >= compared * 4, "top-5 overlap across 5 queries was {agree}/{compared}");
     // Saving a note drops the pack; the next search rebuilds it.
-    save(&mut conn, &p, "memorycastle/journal/2026-02-01-x.md", "# X\nFiles: src/a.rs\n## S\nnew text");
+    save(&mut conn, &p, "memorycastle/journal/2026-02-01-x.md", "# X\nFiles: src/a.rs\n## Decision\nNew decision text.");
     let packs: i64 = conn.query_row("SELECT count(*) FROM vector_bits", [], |r| r.get(0)).unwrap();
     assert_eq!(packs, 0);
 }
@@ -1002,7 +1002,7 @@ fn open_lists_unresolved_items_of_live_notes() {
     let mut conn = db::open_memory().unwrap();
     let p = project(&conn, "openitems", None);
     save(&mut conn, &p, "memorycastle/journal/2026-10-01-a.md", "# A\nFiles: `src/a.rs`\n\n## Decision\nKept.\n\n## Open\n- port `split`\n  its tag belongs to the equation\n- [x] done already\n\nA prose item that\nwraps.\n");
-    save(&mut conn, &p, "memorycastle/journal/2026-10-02-old.md", "# Old\n\n## Open\n- stale item\n");
+    save(&mut conn, &p, "memorycastle/journal/2026-10-02-old.md", "# Old\n\n## Decision\nReplaced later.\n\n## Open\n- stale item\n");
     save(&mut conn, &p, "memorycastle/journal/2026-10-03-new.md", "# New\nSupersedes: 2026-10-02-old.md\n\n## Decision\nReplaced.\n");
     let items = store::open_items(&conn, p.id, None).unwrap();
     let texts: Vec<&str> = items.iter().map(|i| i.text.as_str()).collect();

@@ -75,7 +75,7 @@ combine: no note on this | grep -rn the names you know, then read the code
 ";
 
 #[derive(Parser)]
-#[command(name = "memorycastle", version, about = "Per-project memory for coding agents: decisions, rejected attempts, measurements, preferences", after_help = "Full usage guide for agents, as Markdown:  memcastle guide")]
+#[command(name = "memorycastle", version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("MC_GIT_REV"), ")"), about = "Per-project memory for coding agents: decisions, rejected attempts, measurements, preferences", after_help = "Full usage guide for agents, as Markdown:  memcastle guide")]
 struct Cli {
     /// Act on a named project instead of the git checkout you are in.
     #[arg(long, global = true)]
@@ -86,6 +86,9 @@ struct Cli {
     /// Suppress download progress.
     #[arg(short, long, global = true)]
     quiet: bool,
+    /// Print opt-in local stage timings and graph counts on stderr (no source text).
+    #[arg(long, global = true)]
+    profile: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -177,6 +180,27 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<LearnedCmd>,
     },
+    /// Record explicit project-local retrieval feedback (`helpful` | `incorrect`) or show distinct confirmed intent stats.
+    Feedback {
+        /// Note id to label.
+        #[arg(long)]
+        note_id: Option<i64>,
+        /// Query string associated with the outcome.
+        #[arg(long)]
+        question: Option<String>,
+        /// Explicit label: helpful or incorrect.
+        #[arg(long)]
+        outcome: Option<String>,
+        /// Optional agent session id (defaults to active session or "cli").
+        #[arg(long)]
+        session: Option<String>,
+        /// Optional recorded search id for strict provenance.
+        #[arg(long)]
+        search_id: Option<i64>,
+        /// Show distinct confirmed intents count for this project.
+        #[arg(long)]
+        stats: bool,
+    },
     /// The calibrated show-or-hide policy learned from what agents read after a search; --reset returns to the shipped prior.
     Policy {
         #[arg(long)]
@@ -209,6 +233,9 @@ enum Cmd {
         /// Chunks and FTS only.
         #[arg(long)]
         keyword: bool,
+        /// Force a code-only rebuild using the configured parser (`MEMORYCASTLE_CODE_PARSER`).
+        #[arg(long)]
+        code: bool,
     },
     /// Counts, active space, file size and notes changed on disk since saved.
     Status {
@@ -221,6 +248,12 @@ enum Cmd {
         /// default: the session last declared in this repo.
         #[arg(long)]
         session: Option<String>,
+    },
+    /// Read-only comparison of disk journal files against indexed notes before rebuilding (explains omissions and previews legacy multi-decision repairs).
+    Audit {
+        /// Preview a reviewed non-destructive repair diff for a legacy multi-decision note.
+        #[arg(long)]
+        show_repair: Option<String>,
     },
     /// Check journal notes for shape problems (missing sections, no files, thin decision) without saving.
     Lint {
@@ -344,10 +377,18 @@ enum Cmd {
     /// before the first prompt, with no step to remember.
     #[command(hide = true)]
     Sync,
-    /// Embed every pending chunk, all projects (started detached by a save
-    /// with more than `SAVE_EMBED_MAX` pending).
-    #[command(hide = true)]
-    Embed,
+    /// Embed every pending chunk, all projects (or pending code definitions with `--code`).
+    Embed {
+        /// Embed pending indexed code definitions into `code_vectors` for the current project.
+        #[arg(long)]
+        code: bool,
+        /// Maximum number of code definitions to embed in this run (only with `--code`).
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Path to a pure-Rust `MCVEC1` static embedding table (defaults to `$MEMORYCASTLE_STATIC_MODEL` or `<data_dir>/models/static/static_vec.bin`).
+        #[arg(long = "static")]
+        static_model: Option<PathBuf>,
+    },
     /// Record a file read reported by an agent hook (no output; keyword path).
     #[command(hide = true)]
     Read {
@@ -414,6 +455,12 @@ enum Cmd {
         /// store, and print the questions whose rank moved.
         #[arg(long)]
         compare: Option<String>,
+        /// Code-discovery eval suite JSON (Hit@1, Recall@8, MRR, abstention).
+        #[arg(long)]
+        code: Option<PathBuf>,
+        /// Include per-query rank, selected target, matched alternative, and reason in `--code` eval.
+        #[arg(long)]
+        details: bool,
     },
     /// Write the stored notes of the current project back into the repo (missing or changed files only).
     Export {
@@ -444,6 +491,89 @@ enum Cmd {
         /// The task at hand, judged locally: the notes are ordered by a search of it and those under the search's floor are left out (the edit gate passes the session's last prompt when the judge is off).
         #[arg(long, hide = true, value_name = "TASK")]
         task: Option<String>,
+        /// Compact actionable card output: decision/invariant, current source span, tests and source id; omits empty fields.
+        #[arg(long)]
+        compact: bool,
+        /// Traverse call edges up to this depth (default 1) to surface indirect constraints.
+        #[arg(long, default_value_t = 1)]
+        depth: usize,
+    },
+    /// Expand a note by its `SOURCE` id, frontmatter slug, or path.
+    Show {
+        /// A source id (`2026-12-18-early-delivery-acks`), frontmatter `id`, or note path.
+        source: String,
+    },
+    /// Direction-aware execution path between two symbols over static call edges (with async/queue boundaries).
+    Trace {
+        /// Starting symbol name.
+        from: String,
+        /// Target symbol name.
+        to: String,
+        /// Maximum call-graph hops to search.
+        #[arg(long, default_value_t = 6)]
+        max_depth: usize,
+        /// Traversal mode: `execution` (default, calls/handoffs only), `structure` (also imports and containment, explicitly tagged), or `data-flow` (directed path + static ownership/cost/encode events).
+        #[arg(long, default_value = "execution", value_parser = ["execution", "structure", "data-flow"])]
+        mode: String,
+    },
+    /// Natural-language architecture discovery across files and communities without requiring a known symbol or journals.
+    Explore {
+        /// Topic, subsystem, or symbol name to explore.
+        query: String,
+        /// Maximum matching definitions to return.
+        #[arg(long, default_value_t = 8)]
+        max: usize,
+        /// Rank connected nearby symbols with local residual-push Personalized PageRank (`graph_math::ppr_push`).
+        #[arg(long)]
+        ppr: bool,
+        /// Print diagnostic explanation (scope constraints, concepts, supporting edges, rejected alternatives, stop reason).
+        #[arg(long)]
+        explain: bool,
+    },
+    /// One-request task briefing: controlling decision/invariant, code to inspect, test to verify, relevant measurement, and next step.
+    Brief {
+        /// Task description in plain words.
+        task: String,
+        /// Print diagnostic explanation for candidate selection, abstention, and supporting edges.
+        #[arg(long)]
+        explain: bool,
+    },
+    /// Affected invariants, rejected approaches, definitions, and smallest test set for local git changes.
+    Impact {
+        /// Compare against working tree + staged git diff (default true).
+        #[arg(long, default_value_t = true)]
+        diff: bool,
+        /// Optional git revision to diff against (e.g. HEAD~1 or main).
+        #[arg(long)]
+        base: Option<String>,
+        /// Compact ~200-token output showing invariants, rejected approaches, tests, and counts.
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Derive current decisions, rejected approaches, measurements, and open items for a subsystem.
+    State {
+        /// Subsystem scope prefix (e.g. `messaging.delivery` or `links`).
+        subsystem: String,
+    },
+    /// Static ownership and cost flow scan for a value (borrows, clones, allocations, moves/sends, releases).
+    Flow {
+        /// Variable, field, or type name to trace.
+        value: String,
+        /// Filter to files whose path contains this substring.
+        #[arg(long = "file")]
+        in_file: Option<String>,
+        /// Maximum matching events to print.
+        #[arg(long, default_value_t = 40)]
+        limit: usize,
+    },
+    /// Deterministic module-bounded architecture clusters ranked by call density, with stable IDs.
+    Clusters {
+        /// Also compute Constant Potts Model (CPM) structural communities over resolved call edges (`graph_math::detect_communities_cpm`).
+        #[arg(long)]
+        cpm: bool,
+        /// Resolution parameter gamma for `--cpm`.
+        #[arg(long, default_value_t = 0.5)]
+        gamma: f64,
     },
     /// The unresolved items of every live note's Open section, newest first; with a file or symbol, only the notes about it.
     Open {
@@ -472,6 +602,12 @@ enum Cmd {
         /// Put every definition and mention edge in graph.html (the TSVs always have them).
         #[arg(long)]
         full: bool,
+        /// Omit high-volume textual `mentions` edges from graph export (reversible experiment switch).
+        #[arg(long)]
+        no_mentions: bool,
+        /// Include typed `calls` edges from `code_calls` in graph export.
+        #[arg(long)]
+        calls: bool,
     },
     /// Wire every coding agent on this machine to memorycastle: MCP entries, the Claude Code plugin
     /// and status line, the memory section in CLAUDE.md / AGENTS.md / GEMINI.md, the code index,
@@ -502,6 +638,14 @@ enum Cmd {
         /// Print what would change.
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Import compiler-resolved call edges (JSON array or JSONL, e.g. converted from SCIP/LSP) into `code_calls` with explicit provenance.
+    ImportEdges {
+        /// Path to a JSON array or JSONL file of `{src, caller, callee, line, qual, source}`.
+        file: PathBuf,
+        /// Default provenance label (`scip`, `lsp`, `lsif`, or `compiler`).
+        #[arg(long, default_value = "scip")]
+        source: String,
     },
     /// Print the snippet for CLAUDE.md, AGENTS.md or GEMINI.md.
     Init {
@@ -595,11 +739,32 @@ fn run(cli: Cli) -> Result<()> {
             if files.is_empty() {
                 return Err("nothing to save".into());
             }
-            let (added, updated, unchanged, embedded) = ctx.save_files(&files, force, keyword, "user")?;
+            let rep = ctx.save_files_validated(&files, force, keyword, "user")?;
+            let blocked_files: std::collections::HashSet<&str> = rep.blocked.iter().map(|i| i.path.as_str()).collect();
+            let blocked_file_count = blocked_files.len();
+            let diagnostic_count = rep.blocked.len();
             if cli.json {
-                println!("{}", serde_json::json!({"added": added, "updated": updated, "unchanged": unchanged, "embedded_chunks": embedded}));
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "added": rep.added,
+                        "updated": rep.updated,
+                        "unchanged": rep.unchanged,
+                        "embedded_chunks": rep.embedded,
+                        "blocked": blocked_file_count,
+                        "blocked_files": blocked_file_count,
+                        "diagnostic_count": diagnostic_count,
+                        "errors": rep.blocked,
+                    })
+                );
             } else {
-                println!("added {added}, updated {updated}, unchanged {unchanged}, embedded {embedded} chunks");
+                println!(
+                    "added {}, updated {}, unchanged {}, blocked {} files ({} diagnostics), embedded {} chunks",
+                    rep.added, rep.updated, rep.unchanged, blocked_file_count, diagnostic_count, rep.embedded
+                );
+            }
+            if blocked_file_count > 0 {
+                std::process::exit(1);
             }
         }
         Cmd::Search { query, k, scope, meaning, keyword, explain, sections, whole, brief, full, abs, also, min_confidence } => {
@@ -663,6 +828,42 @@ fn run(cli: Cli) -> Result<()> {
             if let (Some(p), false) = (&ctx.project, explain) {
                 memorycastle::render::record(&ctx.conn, p.id, &r)?;
                 memorycastle::learned::record_search(&ctx.conn, p.id, &query, &also, &r.notes, &ex)?;
+            }
+        }
+        Cmd::Feedback { note_id, question, outcome, session, search_id, stats } => {
+            let pid = ctx.require_project()?.id;
+            if stats || (note_id.is_none() && question.is_none() && outcome.is_none()) {
+                let intents = memorycastle::adaptive::distinct_confirmed_intents(&ctx.conn, pid)?;
+                let active = memorycastle::adaptive::active_feedback(&ctx.conn, pid)?.len();
+                if cli.json {
+                    println!("{}", serde_json::json!({ "project_id": pid, "active_events": active, "distinct_intents": intents }));
+                } else {
+                    println!("feedback: {active} active events, {intents} distinct confirmed intents");
+                }
+                return Ok(());
+            }
+            let nid = note_id.ok_or_else(|| "--note-id is required".to_string())?;
+            let q = question.ok_or_else(|| "--question is required".to_string())?;
+            let out_s = outcome.ok_or_else(|| "--outcome (helpful|incorrect) is required".to_string())?;
+            let out = memorycastle::adaptive::Outcome::parse(&out_s)?;
+            let sess = session
+                .or_else(|| memorycastle::store::current_session(&ctx.conn, pid).ok().flatten())
+                .unwrap_or_else(|| "cli".to_string());
+            let saved = memorycastle::adaptive::record_feedback(
+                &ctx.conn,
+                pid,
+                &sess,
+                &q,
+                nid,
+                out,
+                search_id,
+                memorycastle::sys::now(),
+                false,
+            )?;
+            if saved {
+                println!("recorded {out_s} feedback for note {nid}");
+            } else {
+                println!("feedback skipped (logging disabled)");
             }
         }
         Cmd::Policy { reset } => {
@@ -792,9 +993,109 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
         },
-        Cmd::Reindex { space, keyword } => {
-            let (chunks, embedded) = ctx.reindex(space.is_some(), keyword)?;
-            println!("rebuilt {chunks} chunks, embedded {embedded}");
+        Cmd::Reindex { space, keyword, code } => {
+            if code {
+                if space.is_some() || keyword {
+                    return Err(memorycastle::err!("--code cannot be combined with --space or --keyword"));
+                }
+                let pid = ctx.project.as_ref().map(|p| p.id).ok_or("no project resolved; run inside a repo or pass --project NAME")?;
+                let root = if let Some(r) = &ctx.repo {
+                    r.root.clone()
+                } else {
+                    std::env::current_dir()?
+                };
+                let st = memorycastle::code::index_forced(&mut ctx.conn, pid, &root)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!(
+                        "code rebuilt: seen={} indexed={} unchanged={} removed={} defs={} imports={} calls={} mentions={} fallbacks={} recovered={} ({:.1} ms)",
+                        st.files_seen,
+                        st.files_indexed,
+                        st.files_unchanged,
+                        st.files_removed,
+                        st.defs,
+                        st.imports,
+                        st.calls,
+                        st.mentions,
+                        st.fallbacks,
+                        st.recovered,
+                        st.ms
+                    );
+                }
+            } else {
+                let (chunks, embedded) = ctx.reindex(space.is_some(), keyword)?;
+                println!("rebuilt {chunks} chunks, embedded {embedded}");
+            }
+        }
+        Cmd::Audit { show_repair } => {
+            let root = ctx.repo.as_ref().map(|r| r.root.clone()).unwrap_or_else(|| std::path::PathBuf::from("."));
+            if let Some(target) = show_repair {
+                let p = if std::path::Path::new(&target).is_absolute() {
+                    std::path::PathBuf::from(&target)
+                } else {
+                    root.join(&target)
+                };
+                let content = std::fs::read_to_string(&p)?;
+                match memorycastle::validate::suggest_multi_decision_repair(&content) {
+                    Some(repaired) => {
+                        println!("--- {target}");
+                        println!("+++ {target} (reviewed repair preview; no file modified)");
+                        for (i, (a, b)) in content.lines().zip(repaired.lines()).enumerate() {
+                            if a != b {
+                                println!("@@ line {} @@", i + 1);
+                                println!("-{a}");
+                                println!("+{b}");
+                            }
+                        }
+                    }
+                    None => {
+                        println!("{target}: no automatic legacy multi-decision heading repair applies");
+                    }
+                }
+                return Ok(());
+            }
+            let project = ctx.require_project()?;
+            let rep = memorycastle::validate::audit_journal(&ctx.conn, project.id, &root)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!(
+                    "incremental: indexed_live={}, on_disk={}, unchanged={}, would_add_ok={}, would_add_blocked={}, would_update_ok={}, would_update_blocked={}, db_only={}, blocked_files={}, diagnostics={}",
+                    rep.indexed_live, rep.on_disk, rep.unchanged, rep.would_add_ok, rep.would_add_blocked,
+                    rep.would_update_ok, rep.would_update_blocked, rep.db_only,
+                    rep.blocked_files, rep.diagnostic_count
+                );
+                println!(
+                    "rebuild: accept={}, blocked_files={}, diagnostics={}, indexed_at_risk={}",
+                    rep.rebuild_would_accept, rep.rebuild_blocked_files, rep.rebuild_diagnostic_count, rep.indexed_at_risk
+                );
+                let print_group = |title: &str, entries: &[memorycastle::validate::AuditEntry]| {
+                    if entries.is_empty() {
+                        return;
+                    }
+                    println!("\n{title} ({}):", entries.len());
+                    for e in entries {
+                        let state = if e.indexed { "indexed" } else { "unindexed" };
+                        println!("  [{state}] {}", e.path);
+                        for iss in &e.issues {
+                            println!("    - {}", iss.format_cli());
+                        }
+                        println!("    hint: {}", e.repair_hint);
+                    }
+                };
+                if !rep.guides.is_empty() {
+                    println!("\nguides ({}):", rep.guides.len());
+                    for g in &rep.guides {
+                        println!("  [guide] {g} (handled as living guide, not blocked for missing `## Decision`)");
+                    }
+                }
+                print_group("legacy multi-decision — review required before changing history", &rep.legacy_multi_decision);
+                print_group("unfilled drafts", &rep.unfilled_drafts);
+                print_group("supersession cycles", &rep.supersession_cycles);
+                print_group("invalid decisions", &rep.invalid_decisions);
+                print_group("db_only — missing on disk", &rep.db_only_entries);
+            }
         }
         Cmd::Lint { files } => {
             let root = ctx.repo.as_ref().map(|r| r.root.clone()).unwrap_or_else(|| std::path::PathBuf::from("."));
@@ -879,8 +1180,11 @@ fn run(cli: Cli) -> Result<()> {
                 let mut notes: Vec<PathBuf> = std::fs::read_dir(&journal).map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "md")).collect()).unwrap_or_default();
                 notes.sort();
                 if !notes.is_empty() {
-                    let (added, updated, unchanged, embedded) = ctx.save_files(&notes, false, false, "user")?;
-                    println!("  [did] notes: {added} added, {updated} updated, {unchanged} unchanged, {embedded} chunks embedded");
+                    let rep = ctx.save_files_validated(&notes, false, false, "user")?;
+                    println!(
+                        "  [did] notes: {} added, {} updated, {} unchanged, {} blocked, {} chunks embedded",
+                        rep.added, rep.updated, rep.unchanged, rep.blocked.len(), rep.embedded
+                    );
                 }
                 let mut imported = (0usize, 0usize, 0usize);
                 for (path, kind) in memorycastle::importlog::transcripts_for(&repo) {
@@ -897,7 +1201,7 @@ fn run(cli: Cli) -> Result<()> {
                 } else {
                     println!("  [ok] ledger: no new transcripts for this repo");
                 }
-                if cfg!(feature = "ort") {
+                if cfg!(feature = "ort") && std::env::var_os("MEMORYCASTLE_STATIC_MODEL").is_none() {
                     match memorycastle::serve::spawn_detached() {
                         Ok(true) => println!("  [did] embedding server started (idle 30m)"),
                         Ok(false) => println!("  [ok] embedding server running"),
@@ -1037,7 +1341,8 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 shown.push(h.note_id);
                 let changed = if h.code_changed.is_empty() { String::new() } else { format!("  code changed since: {}", h.code_changed.join(", ")) };
-                out.push_str(&format!("{}:{}  {:.2}  {}{}\n", h.path, h.line, h.trace.judged, h.heading, changed));
+                let modified = if h.draft_modified { "  draft modified (older indexed version)" } else { "" };
+                out.push_str(&format!("{}:{}  {:.2}  {}{}{}\n", h.path, h.line, h.trace.judged, h.heading, changed, modified));
                 // The decision in one sentence: a title gets skimmed, a decision gets read.
                 if let Some(d) = store::decision_sentence(&ctx.conn, h.note_id)? {
                     out.push_str(&format!("    decision: {d}\n"));
@@ -1175,7 +1480,46 @@ fn run(cli: Cli) -> Result<()> {
             );
             std::process::exit(2);
         }
-        Cmd::Embed => {
+        Cmd::Embed { code: embed_code, limit, static_model } => {
+            if embed_code {
+                let pid = ctx.require_project()?.id;
+                if let Some(ref r) = ctx.repo {
+                    memorycastle::code::refresh(&mut ctx.conn, pid, r.code_root())?;
+                }
+                let t0 = std::time::Instant::now();
+                let (space, mut embedder): (memorycastle::embed::Space, Box<dyn memorycastle::embed::Embedder>) =
+                    if let Some(ref sp) = static_model {
+                        let st = memorycastle::embed::static_emb::StaticEmbedder::open(sp)?.with_code_syntax_filter(true);
+                        let sdef = st.space_def();
+                        let space = memorycastle::embed::ensure_code_space(&ctx.conn, &sdef)?;
+                        (space, Box::new(st))
+                    } else if let Some(st) = memorycastle::embed::static_emb::StaticEmbedder::open_default() {
+                        let st = st.with_code_syntax_filter(true);
+                        let sdef = st.space_def();
+                        let space = memorycastle::embed::ensure_code_space(&ctx.conn, &sdef)?;
+                        (space, Box::new(st))
+                    } else {
+                        let space = memorycastle::embed::ensure_space(&ctx.conn, &memorycastle::embed::default_space_def())?;
+                        let emb: Box<dyn memorycastle::embed::Embedder> =
+                            match memorycastle::serve::RemoteEmbedder::connect(space.def.dims) {
+                                Some(r) => Box::new(r),
+                                None => memorycastle::embed::open_default(cli.quiet)?,
+                            };
+                        (space, emb)
+                    };
+                let r = memorycastle::discovery::embed_code_defs_report(&mut ctx.conn, pid, &space, embedder.as_mut(), limit)?;
+                println!(
+                    "embedded {} code defs, reused {}, pending {} ({}, {}d {}) in {:.0}ms",
+                    r.embedded,
+                    r.reused,
+                    r.pending_remaining,
+                    space.def.model,
+                    space.def.dims,
+                    space.def.precision,
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+                return Ok(());
+            }
             // Detached, so nobody sees stderr: a failure is retried twice and
             // the last error kept in meta `embedding_error` (the first run on
             // the real store stopped 490 chunks in with the error discarded).
@@ -1209,7 +1553,8 @@ fn run(cli: Cli) -> Result<()> {
             files.sort();
             let mut parts = Vec::new();
             if !files.is_empty() {
-                let (added, updated, _, _) = ctx.save_files(&files, false, false, "sync")?;
+                let rep = ctx.save_files_validated(&files, false, false, "sync")?;
+                let (added, updated) = (rep.added, rep.updated);
                 if added + updated > 0 {
                     parts.push(format!("ingested {} note{}{}", added + updated, if added + updated == 1 { "" } else { "s" }, if added > 0 && updated > 0 { format!(" ({added} new, {updated} updated)") } else if updated > 0 { " (updated)".into() } else { " (new)".into() }));
                 }
@@ -1536,6 +1881,9 @@ fn run(cli: Cli) -> Result<()> {
                     println!("notes about files that no longer exist: {}", list.join(", "));
                 }
                 if let Some(pid) = ctx.project.as_ref().map(|p| p.id) {
+                  if let Some((sp_label, idx_n, tot_n)) = memorycastle::discovery::code_vector_status(&ctx.conn, pid) {
+                      println!("code_vectors: {idx_n}/{tot_n} indexed ({} pending) [{sp_label}]", tot_n.saturating_sub(idx_n));
+                  }
                   if let Ok(wide) = memorycastle::code::wide_defs(&ctx.conn, pid, 5) {
                     if !wide.is_empty() {
                         let list: Vec<String> = wide.iter().map(|(p, n, w)| format!("{p} {n} ({w} lines)")).collect();
@@ -1633,7 +1981,43 @@ fn run(cli: Cli) -> Result<()> {
             eprintln!("memorycastle: serving embeddings on {} (idle {}s)", serve::socket_path().display(), idle.as_secs());
             serve::run(listener, e, idle)?;
         }
-        Cmd::Eval { gold, baseline, meaning, keyword, gate, gate_recall, gate_absent, compare } => {
+        Cmd::Eval { gold, baseline, meaning, keyword, gate, gate_recall, gate_absent, compare, code: code_eval, details } => {
+            if let Some(code_path) = code_eval {
+                let pid = ctx.require_project()?.id;
+                let root = ctx.repo.as_ref().map(|r| r.code_root().to_path_buf());
+                if let Some(ref r) = root {
+                    memorycastle::code::refresh(&mut ctx.conn, pid, r)?;
+                }
+                let text = std::fs::read_to_string(&code_path).map_err(|e| format!("{}: {e}", code_path.display()))?;
+                let cases: Vec<memorycastle::discovery::CodeEvalCase> = serde_json::from_str(&text)?;
+                let report = memorycastle::discovery::eval_code_discovery_detailed(&ctx.conn, pid, root.as_deref(), &cases, details)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    let abs_str = match report.abstention_accuracy {
+                        Some(v) => format!("{v:.3}"),
+                        None => "unmeasured".to_string(),
+                    };
+                    println!(
+                        "code eval ({} cases): hit@1={:.3} recall@8={:.3} mrr={:.3} abstain={abs_str} ({} abstain cases)",
+                        report.total, report.hit_at_1, report.recall_at_8, report.mrr, report.abstain_cases
+                    );
+                    let mut cats: Vec<_> = report.by_category.iter().collect();
+                    cats.sort_by_key(|(k, _)| k.as_str());
+                    for (cat, (ok, tot)) in cats {
+                        println!("  {cat}: {ok}/{tot}");
+                    }
+                    if details {
+                        for d in &report.details {
+                            let rk = d.target_rank.map(|r| r.to_string()).unwrap_or_else(|| "-".to_string());
+                            let sel = d.selected.as_deref().unwrap_or("none");
+                            let rsn = d.reason.as_deref().unwrap_or("");
+                            println!("  [{}] rank={rk} sel={sel} ({rsn}) | {}", d.category, d.query);
+                        }
+                    }
+                }
+                return Ok(());
+            }
             let gold_path = gold.unwrap_or_else(|| memorycastle::sys::data_dir().join("gold.json"));
             let set = eval::load_gold(&gold_path)?;
             let mode = if meaning { Mode::Meaning } else if keyword { Mode::Keyword } else { Mode::Auto };
@@ -1648,7 +2032,7 @@ fn run(cli: Cli) -> Result<()> {
                 Some(other) => return Err(format!("unknown baseline '{other}' (try grep)").into()),
                 None => {
                     let label = match mode { Mode::Keyword => "keyword", Mode::Meaning => "meaning", Mode::Auto => "auto" };
-                    if mode != Mode::Keyword && cfg!(feature = "ort") {
+                    if mode != Mode::Keyword && embed::has_runtime() {
                         ctx.embedder()?;
                     }
                     let (conn, warm) = ctx.parts();
@@ -1657,7 +2041,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
             };
             println!("{}", serde_json::to_string_pretty(&report)?);
-            if baseline.is_none() {
+            if baseline.is_none() && std::env::var_os("MEMORYCASTLE_NO_LEDGER").is_none() {
                 db::meta_set(&ctx.conn, "last_eval", &serde_json::to_string(&report)?)?;
             }
             let fails = eval::retrieval_gate(&report, gate_recall, gate_absent);
@@ -1672,7 +2056,1031 @@ fn run(cli: Cli) -> Result<()> {
                 println!("gates passed");
             }
         }
-        Cmd::Links { target, at, context, once, all, for_task, task } => {
+        Cmd::Show { source } => {
+            let pid = ctx.require_project()?.id;
+            let Some((id, path, title, content)) = store::find_note_by_source(&ctx.conn, pid, &source)? else {
+                println!("no note found for source '{source}'");
+                return Ok(());
+            };
+            let meta = store::note_meta(&ctx.conn, id)?;
+            if cli.json {
+                let source_id = store::source_id_for(&meta.slug, &path);
+                println!("{}", serde_json::json!({
+                    "id": id,
+                    "source": source_id,
+                    "path": path,
+                    "title": title,
+                    "meta": meta,
+                    "content": content,
+                }));
+            } else {
+                println!("{path}");
+                if !meta.status.is_empty() || !meta.scope.is_empty() {
+                    let mut tags = Vec::new();
+                    if !meta.status.is_empty() { tags.push(format!("status={}", meta.status)); }
+                    if !meta.scope.is_empty() { tags.push(format!("scope={}", meta.scope)); }
+                    println!("{}", tags.join("  "));
+                }
+                print!("{content}");
+                if !content.ends_with('\n') {
+                    println!();
+                }
+            }
+        }
+        Cmd::Trace { from, to, max_depth, mode } => {
+            let t_total = std::time::Instant::now();
+            let pid = ctx.require_project()?.id;
+            let root = ctx.repo.as_ref().map(|r| r.code_root().to_path_buf());
+            let t_ref = std::time::Instant::now();
+            if let Some(ref r) = root {
+                memorycastle::code::refresh(&mut ctx.conn, pid, r)?;
+            }
+            let refresh_ms = t_ref.elapsed().as_secs_f64() * 1000.0;
+            if mode == "data-flow" {
+                let r = root.as_deref().ok_or("not in a git repository")?;
+                let (res, events) = memorycastle::code::trace_data_flow(&ctx.conn, pid, r, &from, &to, max_depth)?;
+                if cli.profile {
+                    eprintln!("profile: trace mode=data-flow refresh_ms={refresh_ms:.1} total_ms={:.1} hops={} reachable={} events={}", t_total.elapsed().as_secs_f64() * 1000.0, res.hops.len(), res.reachable_count, events.len());
+                }
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&serde_json::json!({"trace": res, "flow_events": events}))?);
+                } else {
+                    if res.found {
+                        println!("PATH {} -> {} ({} hops, {})", res.from, res.to, res.hops.len(), res.evidence);
+                        for (i, h) in res.hops.iter().enumerate() {
+                            println!("  {}. {} --[{}]--> {}  ({}:{})", i + 1, h.from, h.edge_kind, h.to, h.src, h.line);
+                        }
+                    } else {
+                        println!("NO_PATH {} -> {} ({})", res.from, res.to, res.evidence);
+                        println!("GAP {}", res.gap_hint);
+                    }
+                    if !events.is_empty() {
+                        println!("FLOW_EVENTS (static hypotheses)");
+                        for ev in &events {
+                            println!("  {}:{}  [{}] {}  — {}", ev.path, ev.line, ev.kind, ev.snippet, ev.note);
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            let res = if mode == "structure" {
+                memorycastle::code::trace_structure(&ctx.conn, pid, &from, &to, max_depth)?
+            } else {
+                memorycastle::code::trace_path_at(&ctx.conn, pid, root.as_deref(), &from, &to, max_depth)?
+            };
+            if cli.profile {
+                eprintln!("profile: trace mode={mode} refresh_ms={refresh_ms:.1} total_ms={:.1} found={} hops={} reachable={}", t_total.elapsed().as_secs_f64() * 1000.0, res.found, res.hops.len(), res.reachable_count);
+            }
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else if res.found {
+                let async_note = if res.has_async_boundary { " [includes async/queue/callback boundary]" } else { "" };
+                println!("PATH {} -> {} ({} hops, {}){async_note}", res.from, res.to, res.hops.len(), res.evidence);
+                for (i, h) in res.hops.iter().enumerate() {
+                    let q = if h.qual.is_empty() { String::new() } else { format!(" qual={}", h.qual) };
+                    println!("  {}. {} --[{}]--> {}  ({}:{}{q})", i + 1, h.from, h.edge_kind, h.to, h.src, h.line);
+                }
+            } else {
+                println!("NO_PATH {} -> {} ({})", res.from, res.to, res.evidence);
+                println!("GAP {}", res.gap_hint);
+            }
+        }
+        Cmd::Explore { query, max, ppr, explain } => {
+            let pid = ctx.require_project()?.id;
+            let root = ctx.repo.as_ref().map(|r| r.code_root().to_path_buf());
+            if let Some(ref r) = root {
+                memorycastle::code::refresh(&mut ctx.conn, pid, r)?;
+            }
+            let res = memorycastle::code::explore_with_root(&ctx.conn, pid, root.as_deref(), &query, max, explain)?;
+            let ppr_top: Vec<(String, f64)> = if ppr && !res.nodes.is_empty() {
+                // Fast bounded local BFS adjacency keyed by resolved `(path, name)`
+                // identity (avoids scanning the entire repo's multi-line signatures!).
+                let t_ppr_build = std::time::Instant::now();
+                let prep = memorycastle::code::local_ppr_graph_with_stats(&ctx.conn, pid, &res.nodes, 64)?;
+                let build_ms = t_ppr_build.elapsed().as_secs_f64() * 1000.0;
+                let t_ppr_rank = std::time::Instant::now();
+                let pr = memorycastle::graph_math::ppr_push(&prep.adj, &prep.seeds, 0.85, 1e-4, 2000);
+                let rank_ms = t_ppr_rank.elapsed().as_secs_f64() * 1000.0;
+                let stop_label = if pr.stopped_reason == "max_pushes" {
+                    "incomplete(max_pushes)"
+                } else {
+                    pr.stopped_reason
+                };
+                if cli.profile {
+                    eprintln!(
+                        "profile: explore ppr_build_ms={build_ms:.2} ppr_rank_ms={rank_ms:.2} ppr_nodes={} ppr_edges={} ppr_cache_hit={} ppr_gen={} ppr_pushes={} ppr_residual={:.6} ppr_stop={stop_label}",
+                        prep.id_to_label.len(),
+                        prep.inspected_edges,
+                        prep.cache_hit,
+                        prep.index_gen,
+                        pr.pushes,
+                        pr.residual_mass
+                    );
+                }
+                let mut ranked: Vec<(String, f64)> = pr.scores.into_iter().map(|(id, sc)| (prep.id_to_label[id as usize].clone(), sc)).collect();
+                ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+                ranked.truncate(6);
+                ranked
+            } else {
+                Vec::new()
+            };
+            if cli.json {
+                let mut obj = serde_json::to_value(&res)?;
+                if !ppr_top.is_empty() {
+                    obj.as_object_mut().unwrap().insert("ppr".into(), serde_json::json!(ppr_top.iter().map(|(n, s)| serde_json::json!({"name": n, "score": s})).collect::<Vec<_>>()));
+                }
+                println!("{}", serde_json::to_string_pretty(&obj)?);
+            } else if res.abstained {
+                let reason = res.explain.as_ref().map(|e| e.stop_reason.as_str()).unwrap_or("out of domain: unsupported concept");
+                println!("NO_MATCH '{query}' ({reason})");
+            } else if res.nodes.is_empty() {
+                println!("no matching symbols found for '{query}'; try broader words or `memcastle clusters`");
+            } else {
+                println!("EXPLORE {query} ({} components, {} omitted)", res.nodes.len(), res.omitted);
+                for n in &res.nodes {
+                    let span = if n.end > n.line { format!("{}:{}-{}", n.path, n.line, n.end) } else { format!("{}:{}", n.path, n.line) };
+                    println!("  {}  {span}  [{}]", n.name, n.community);
+                    if !n.callers.is_empty() {
+                        println!("    in:  {}", n.callers.join(", "));
+                    }
+                    if !n.callees.is_empty() {
+                        println!("    out: {}", n.callees.join(", "));
+                    }
+                }
+                if !res.alternatives.is_empty() {
+                    println!("ALTERNATIVES {}", res.alternatives.join(" | "));
+                }
+                if !ppr_top.is_empty() {
+                    println!("PPR (local residual-push, alpha=0.85)");
+                    for (name, sc) in &ppr_top {
+                        println!("  {name}  {sc:.4}");
+                    }
+                }
+                if !res.boundaries.is_empty() {
+                    println!("BOUNDARIES");
+                    for b in &res.boundaries {
+                        println!("  {b}");
+                    }
+                }
+                if !res.tests.is_empty() {
+                    println!("TESTS {}", res.tests.join(", "));
+                }
+                if res.omitted > 0 {
+                    println!("+{} more omitted (increase --max)", res.omitted);
+                }
+            }
+            if !cli.json {
+                if let Some(ex) = &res.explain {
+                    println!("EXPLAIN stop={}", ex.stop_reason);
+                    if !ex.scope_constraints.is_empty() {
+                        println!("  scopes: {}", ex.scope_constraints.join(", "));
+                    }
+                    if !ex.matched_concepts.is_empty() {
+                        println!("  matched: {}", ex.matched_concepts.join(", "));
+                    }
+                    if !ex.unsupported_concepts.is_empty() {
+                        println!("  unsupported: {}", ex.unsupported_concepts.join(", "));
+                    }
+                    if !ex.supporting_edges.is_empty() {
+                        println!("  edges: {}", ex.supporting_edges.join("; "));
+                    }
+                    if !ex.missing_stages.is_empty() {
+                        println!("  missing_stages: {}", ex.missing_stages.join(", "));
+                    }
+                    if !ex.rejected_alternatives.is_empty() {
+                        println!("  rejected: {}", ex.rejected_alternatives.join("; "));
+                    }
+                    if !ex.sem_deltas.is_empty() {
+                        println!("  sem_deltas: {}", ex.sem_deltas.join("; "));
+                    }
+                }
+            }
+        }
+        Cmd::Brief { task, explain } => {
+            let t_total = std::time::Instant::now();
+            let pid = ctx.require_project()?.id;
+            let t_ref = std::time::Instant::now();
+            let root = ctx.repo.as_ref().map(|r| r.code_root().to_path_buf());
+            if let Some(ref r) = root {
+                memorycastle::code::refresh(&mut ctx.conn, pid, r)?;
+            }
+            let refresh_ms = t_ref.elapsed().as_secs_f64() * 1000.0;
+            let wants_metric = store::query_wants_metric(&task);
+            let t_q = std::time::Instant::now();
+            let candidates = store::brief_candidates(&ctx.conn, pid, &task, 8)?;
+            let exp = memorycastle::code::explore_with_root(&ctx.conn, pid, root.as_deref(), &task, 4, explain || !wants_metric)?;
+            let task_low = task.to_ascii_lowercase();
+            let wants_bench = task_low.contains("bench") || task_low.contains("load") || task_low.contains("latency") || task_low.contains("throughput") || task_low.contains("alloc");
+            let explicit_scopes: Vec<&str> = ["web", "android", "ios", "mobile", "server", "backend"]
+                .into_iter()
+                .filter(|s| task_low.split(|c: char| !c.is_alphanumeric()).any(|w| w == *s))
+                .collect();
+            let top_owner_or_name: Option<String> = exp.nodes.first().map(|n| n.name.clone());
+            // Filter out journals incompatible with abstention or explicit scope/symbol target.
+            let wants_test_artifact = memorycastle::code::query_wants_test_artifact(&task);
+            let asks_routing_action = !wants_test_artifact
+                && (task_low.contains("worker")
+                    || task_low.contains("route")
+                    || task_low.contains("forward")
+                    || task_low.contains("send")
+                    || task_low.contains("sent")
+                    || task_low.contains("push")
+                    || task_low.contains("dispatch")
+                    || task_low.contains("distribute")
+                    || task_low.contains("fanout")
+                    || task_low.contains("stops message delivery")
+                    || ((task_low.contains("deliver") || task_low.contains("delivers") || task_low.contains("delivered"))
+                        && (task_low.contains("persisted")
+                            || task_low.contains("committed")
+                            || task_low.contains("recipient")
+                            || task_low.contains("receiving")
+                            || task_low.contains("live"))));
+            let asks_coverage = task_low.contains("test") || task_low.contains("verify") || task_low.contains("coverage") || task_low.contains("without losing") || task_low.contains("preserv");
+            let outcome_kind = memorycastle::code::classify_outcome_query(&task);
+            let asks_failure = outcome_kind != memorycastle::code::OutcomeKind::Success;
+            let is_location_q = asks_routing_action
+                && (task_low.starts_with("where ")
+                    || task_low.starts_with("who ")
+                    || task_low.starts_with("which function")
+                    || task_low.starts_with("which worker")
+                    || task_low.starts_with("which code")
+                    || task_low.starts_with("which path")
+                    || task_low.starts_with("what code")
+                    || task_low.starts_with("what stops")
+                    || task_low.starts_with("in a mixed batch")
+                    || task_low.starts_with("how does ")
+                    || task_low.contains(" where ")
+                    || task_low.contains(" which function")
+                    || task_low.contains(" which worker")
+                    || task_low.contains(" which code")
+                    || task_low.contains(" who "));
+            let mut best_note = if wants_metric {
+                candidates.into_iter().next()
+            } else if exp.abstained {
+                let unsup: Vec<String> = exp
+                    .explain
+                    .as_ref()
+                    .map(|e| e.unsupported_concepts.clone())
+                    .unwrap_or_default();
+                let task_cw: std::collections::HashSet<String> = memorycastle::search::content_words(&task).into_iter().collect();
+                candidates.into_iter().find(|c| {
+                    let hay = format!("{} {} {} {}", c.title, c.meta.slug, c.decision.as_deref().unwrap_or(""), c.meta.invariant).to_ascii_lowercase();
+                    if !unsup.is_empty() && unsup.iter().all(|u| hay.contains(u)) {
+                        return true;
+                    }
+                    let note_cw: std::collections::HashSet<String> = memorycastle::search::content_words(&hay).into_iter().collect();
+                    task_cw.intersection(&note_cw).count() >= 2
+                        && !memorycastle::discovery::missing_note_files(&ctx.conn, pid, c.note_id).is_empty()
+                })
+            } else {
+                candidates.into_iter().find(|c| {
+                    let hay = format!("{} {} {} {} {}", c.meta.scope, c.meta.slug, c.title, c.decision.as_deref().unwrap_or(""), c.meta.invariant).to_ascii_lowercase();
+                    if !wants_metric && !wants_bench {
+                        let sl = c.meta.slug.to_ascii_lowercase();
+                        let tl = c.title.to_ascii_lowercase();
+                        if sl.contains("bench") || tl.contains("benchmark") || tl.contains("before/after host") {
+                            return false;
+                        }
+                    }
+                    if memorycastle::code::text_mismatches_pq_standard(&task, &hay) {
+                        return false;
+                    }
+                    if wants_test_artifact {
+                        let matches_test_target = top_owner_or_name.as_deref().is_some_and(|tn| {
+                            let short = tn.rsplit("::").next().unwrap_or(tn).to_ascii_lowercase();
+                            short.len() >= 5 && hay.contains(&short)
+                        });
+                        if !matches_test_target {
+                            return false;
+                        }
+                    }
+                    if outcome_kind == memorycastle::code::OutcomeKind::LiveDelivered
+                        && !hay.contains("live_delivered")
+                        && !hay.contains("delivered live")
+                        && !hay.contains("live delivery")
+                    {
+                        return false;
+                    }
+                    if outcome_kind == memorycastle::code::OutcomeKind::MixedBatch
+                        && !hay.contains("mixed")
+                        && !hay.contains("non-durable")
+                        && !hay.contains("per-item")
+                        && !hay.contains("per item")
+                    {
+                        return false;
+                    }
+                    if asks_failure && !memorycastle::code::query_asks_failure_outcome(&hay) {
+                        return false;
+                    }
+                    if is_location_q && !memorycastle::code::journal_explains_handoff(&hay, top_owner_or_name.as_deref()) {
+                        return false;
+                    }
+                    if !memorycastle::code::journal_supports_action(&task, &hay, top_owner_or_name.as_deref()) {
+                        return false;
+                    }
+                    if explicit_scopes.is_empty() {
+                        return true;
+                    }
+                    let mentions_scope = explicit_scopes.iter().any(|s| {
+                        hay.contains(s) || (*s == "backend" && hay.contains("server")) || (*s == "server" && hay.contains("backend"))
+                    });
+                    let mentions_target = top_owner_or_name.as_deref().is_some_and(|tn| {
+                        let short = tn.rsplit("::").next().unwrap_or(tn).to_ascii_lowercase();
+                        let owner = tn.split("::").next().unwrap_or("").to_ascii_lowercase();
+                        (!short.is_empty() && short.len() >= 4 && hay.contains(&short))
+                            || (!owner.is_empty() && owner.len() >= 4 && hay.contains(&owner))
+                    });
+                    let task_cw: std::collections::HashSet<String> = memorycastle::search::content_words(&task).into_iter().collect();
+                    let note_cw: std::collections::HashSet<String> = memorycastle::search::content_words(&hay).into_iter().collect();
+                    let overlap = task_cw.intersection(&note_cw).count();
+                    mentions_target || (mentions_scope && overlap >= 2)
+                })
+            };
+            let mut keep_line = None;
+            let mut test_line = None;
+            let mut measured_line = None;
+            let mut source_id = None;
+            let mut connected_inspect: Option<String> = None;
+            let mut proposed_override: Option<String> = None;
+            let mut override_reason: Option<&'static str> = None;
+            let mut missing_files_lead: Vec<String> = Vec::new();
+            if let Some(c) = &best_note {
+                let missing = memorycastle::discovery::missing_note_files(&ctx.conn, pid, c.note_id);
+                if !missing.is_empty() {
+                    missing_files_lead = missing;
+                }
+                let sid = store::source_id_for(&c.meta.slug, &c.path);
+                let text = if !c.meta.invariant.is_empty() {
+                    c.meta.invariant.clone()
+                } else if let Some(d) = &c.decision {
+                    d.clone()
+                } else {
+                    c.title.clone()
+                };
+                let label = if c.meta.status == "rejected" || c.meta.status == "abandoned" { "REJECTED" } else { "KEEP" };
+                keep_line = Some((label.to_string(), text));
+                if !wants_metric && !c.meta.tests.is_empty() {
+                    let filtered: Vec<String> = c
+                        .meta
+                        .tests
+                        .iter()
+                        .filter(|t| {
+                            let tl = t.to_ascii_lowercase();
+                            wants_bench || (!tl.contains("bench") && !tl.contains("allocate_zero") && !tl.contains("load_test"))
+                        })
+                        .cloned()
+                        .collect();
+                    if !filtered.is_empty() {
+                        test_line = Some(filtered.join(", "));
+                    }
+                }
+                if !wants_metric {
+                    let task_terms: std::collections::HashSet<String> = memorycastle::search::content_words(&task).into_iter().collect();
+                    let asks_measure = task_low.contains("latency") || task_low.contains("throughput") || task_low.contains("perf") || task_low.contains("benchmark") || task_low.contains("measured");
+                    if asks_measure {
+                        if let Some(m) = store::section_body(&ctx.conn, c.note_id, "Measured")? {
+                            if let Some(first) = m.lines().map(str::trim).find(|l| !l.is_empty()) {
+                                let clean = first.trim_start_matches("- ").trim();
+                                let m_terms: std::collections::HashSet<String> = memorycastle::search::content_words(clean).into_iter().collect();
+                                if task_terms.intersection(&m_terms).count() >= 2 {
+                                    measured_line = Some(if clean.chars().count() <= 200 {
+                                        clean.to_string()
+                                    } else {
+                                        let pref: String = clean.chars().take(200).collect();
+                                        pref.rfind(". ").map(|i| pref[..=i].trim().to_string())
+                                            .or_else(|| pref.rfind(' ').map(|i| format!("{}…", pref[..i].trim_end_matches([',', ';', ':']))))
+                                            .unwrap_or(pref)
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                // Prefer a code span actually linked to the winning note over an unrelated FTS hit,
+                // BUT never let an alphabetically earlier or rejected link (e.g. `is_same_subnet`)
+                // override `exp.nodes.first()` when that winner is itself linked or named in the note!
+                let top_short = top_owner_or_name
+                    .as_deref()
+                    .map(|tn| tn.rsplit("::").next().unwrap_or(tn).to_ascii_lowercase())
+                    .unwrap_or_default();
+                let note_text_low = format!("{} {} {}", c.title, c.decision.as_deref().unwrap_or(""), c.meta.invariant).to_ascii_lowercase();
+                let top_cov = top_owner_or_name
+                    .as_deref()
+                    .map(|tn| memorycastle::code::symbol_query_overlap(&task, tn))
+                    .unwrap_or(0);
+                if let Ok(mut stmt) = ctx.conn.prepare("SELECT target FROM links WHERE note_id = ?1 AND kind = ?2 LIMIT 24") {
+                    let syms: Vec<String> = stmt
+                        .query_map(rusqlite::params![c.note_id, graph::Kind::Symbol as i64], |r| r.get(0))
+                        .map(|rows| rows.flatten().collect())
+                        .unwrap_or_default();
+                    let top_is_linked = !top_short.is_empty()
+                        && syms.iter().any(|s| s.rsplit("::").next().unwrap_or(s).eq_ignore_ascii_case(&top_short));
+                    if !top_is_linked {
+                        let mut best_link: Option<(i32, String)> = None;
+                        for s in syms {
+                            let s_low = s.rsplit("::").next().unwrap_or(&s).to_ascii_lowercase();
+                            let looks_rejected = note_text_low.contains(&format!("instead of {s_low}"))
+                                || note_text_low.contains(&format!("not {s_low}"))
+                                || note_text_low.contains(&format!("reject {s_low}"))
+                                || note_text_low.contains(&format!("rejected {s_low}"))
+                                || note_text_low.contains(&format!("replaced {s_low}"))
+                                || note_text_low.contains(&format!("replacing {s_low}"));
+                            if looks_rejected {
+                                continue;
+                            }
+                            if let Ok(defs) = memorycastle::code::defs_named(&ctx.conn, pid, &s) {
+                                if let Some(d) = defs.first() {
+                                    let asks_worker = task_low.contains("worker")
+                                        || task_low.contains("where ")
+                                        || task_low.contains("how does")
+                                        || task_low.contains("how do we")
+                                        || task_low.contains("checks if")
+                                        || task_low.contains("still running")
+                                        || task_low.contains("in progress");
+                                    if asks_worker && d.kind != "fn" {
+                                        continue;
+                                    }
+                                    if asks_routing_action && !memorycastle::code::has_outbound_routing_evidence(&ctx.conn, pid, &d.path, &d.name) {
+                                        continue;
+                                    }
+                                    if memorycastle::code::text_mismatches_pq_standard(&task, &format!("{} {}", d.path, d.name)) {
+                                        continue;
+                                    }
+                                    let cand_cov = memorycastle::code::symbol_query_overlap(&task, &d.name);
+                                    if top_cov >= 1 && cand_cov < top_cov {
+                                        continue;
+                                    }
+                                    let mut lscore = 0i32;
+                                    if c.title.to_ascii_lowercase().contains(&s_low) {
+                                        lscore += 6;
+                                    }
+                                    if c.decision.as_deref().unwrap_or("").to_ascii_lowercase().contains(&s_low) {
+                                        lscore += 4;
+                                    }
+                                    if c.meta.invariant.to_ascii_lowercase().contains(&s_low) {
+                                        lscore += 4;
+                                    }
+                                    if d.kind == "fn" {
+                                        lscore += 2;
+                                    }
+                                    if best_link.as_ref().is_none_or(|(bs, _)| lscore > *bs) {
+                                        let span = if d.end > d.line { format!("{}:{}-{}", d.path, d.line, d.end) } else { format!("{}:{}", d.path, d.line) };
+                                        best_link = Some((lscore, format!("{} at {span}", d.name)));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((_, chosen)) = best_link {
+                            let cand_sym = chosen.split(" at ").next().unwrap_or(&chosen);
+                            let (allow, why) = if !top_short.is_empty() {
+                                memorycastle::code::journal_override_decision(&task, &top_short, cand_sym)
+                            } else {
+                                (true, "no_pre_journal_target")
+                            };
+                            proposed_override = Some(chosen.clone());
+                            override_reason = Some(why);
+                            if allow {
+                                connected_inspect = Some(chosen);
+                            }
+                        }
+                    }
+                }
+                source_id = Some(sid);
+            }
+            if measured_line.is_none() && wants_metric {
+                let bench_obs = ctx.repo.as_ref().and_then(|r| store::find_bench_observation(r.code_root(), &task));
+                if let Some(obs) = bench_obs {
+                    let st = if obs.stage.is_empty() { String::new() } else { format!("stage={}, ", obs.stage) };
+                    measured_line = Some(format!(
+                        "{} {}: {} {} ({st}{})  [SOURCE {}]",
+                        obs.metric, obs.stat, obs.value, obs.unit, obs.conditions, obs.source_id
+                    ));
+                } else {
+                    let journal_m = store::find_comparable_measurement(&ctx.conn, pid, &task)?;
+                    if let Some(cm) = journal_m {
+                        measured_line = Some(format!("{}  [SOURCE {}]", cm.text, cm.source_id));
+                    } else {
+                        measured_line = Some(format!(
+                            "unavailable (no verified journal or bench observation matching {})",
+                            store::measurement_query_conditions(&task)
+                        ));
+                    }
+                }
+            }
+            let conflicts = if best_note.is_some() {
+                store::detect_conflicts(&ctx.conn, pid, best_note.as_ref().map(|c| c.meta.scope.as_str()).filter(|s| !s.is_empty()))?
+            } else {
+                Vec::new()
+            };
+            // On explicit scope/symbol tasks, prefer the source-discovered target when
+            // it differs in scope from the journal link.
+            let explicit_symbol_hit = exp
+                .nodes
+                .first()
+                .is_some_and(|n| memorycastle::code::query_names_symbol(&task, &n.name));
+            let inspect = if wants_metric {
+                None
+            } else if exp.abstained && (best_note.is_none() || wants_test_artifact) {
+                None
+            } else if !explicit_scopes.is_empty() || wants_test_artifact || explicit_symbol_hit {
+                exp.nodes.first().map(|n| {
+                    let span = if n.end > n.line { format!("{}:{}-{}", n.path, n.line, n.end) } else { format!("{}:{}", n.path, n.line) };
+                    format!("{} at {span} [{}]", n.name, n.community)
+                }).or(if wants_test_artifact { None } else { connected_inspect })
+            } else {
+                connected_inspect.or_else(|| {
+                    exp.nodes.first().map(|n| {
+                        let span = if n.end > n.line { format!("{}:{}-{}", n.path, n.line, n.end) } else { format!("{}:{}", n.path, n.line) };
+                        format!("{} at {span} [{}]", n.name, n.community)
+                    })
+                })
+            };
+            // For location/handoff questions, inspect enclosing control-flow guards on
+            // failure-outcome queries (`if !outcome.durable { continue; }`) instead of
+            // claiming the send site is reached; otherwise attach the outbound call site.
+            let mut guard_report: Option<memorycastle::code::CallGuardReport> = None;
+            let inspect = if is_location_q || asks_failure {
+                inspect.map(|ins| {
+                    let target_sym = ins.split(" at ").next().unwrap_or(&ins);
+                    let target_path = ins.split(" at ").nth(1).and_then(|r| r.split(':').next()).unwrap_or("");
+                    if asks_failure {
+                        if let Some(gr) = memorycastle::code::analyze_outbound_guards_for_query(&ctx.conn, pid, root.as_deref(), target_path, target_sym, outcome_kind, &task) {
+                            let summary = gr.summary.clone();
+                            guard_report = Some(gr);
+                            format!("{ins} | {summary}")
+                        } else {
+                            format!("{ins} | failure-path reachability unverified (no local guard/call analysis available)")
+                        }
+                    } else if let Some(handoff) = memorycastle::code::resolve_outbound_handoff(&ctx.conn, pid, root.as_deref(), target_path, target_sym, &task) {
+                        format!("{ins} -> {handoff}")
+                    } else if let Some(site) = memorycastle::code::outbound_call_site(&ctx.conn, pid, target_path, target_sym) {
+                        format!("{ins} -> {site}")
+                    } else {
+                        ins
+                    }
+                })
+            } else if !wants_test_artifact {
+                inspect.map(|ins| {
+                    let target_sym = ins.split(" at ").next().unwrap_or(&ins);
+                    let target_path = ins.split(" at ").nth(1).and_then(|r| r.split(':').next()).unwrap_or("");
+                    if let Some(note) = memorycastle::code::broader_caller_callee_note(&ctx.conn, pid, target_path, target_sym, &task) {
+                        format!("{ins} -> {note}")
+                    } else {
+                        ins
+                    }
+                })
+            } else {
+                inspect
+            };
+            // PR 3: Evidence-graded reverse-call verification plan starting from the
+            // exact resolved `inspect` target (with assertion scan & explicit coverage gap).
+            // For pure location or failure-outcome questions, omit VERIFY unless the user
+            // explicitly asks about tests/coverage/preservation.
+            let mut verify_plan: Option<memorycastle::code::VerificationPlan> = None;
+            if (is_location_q || asks_failure) && !asks_coverage {
+                test_line = None;
+            } else if !wants_metric && !exp.abstained {
+                if let Some(ins) = &inspect {
+                    let target_sym = ins.split(" at ").next().unwrap_or(ins);
+                    let target_path = ins
+                        .split(" at ")
+                        .nth(1)
+                        .and_then(|r| r.split(':').next())
+                        .unwrap_or("");
+                    if let Ok(vp) = memorycastle::code::verify_tests_for(
+                        &ctx.conn,
+                        pid,
+                        root.as_deref(),
+                        target_sym,
+                        target_path,
+                        &task,
+                        2,
+                    ) {
+                        if !vp.tests.is_empty() {
+                            let target_short = target_sym.rsplit("::").next().unwrap_or(target_sym);
+                            let formatted: Vec<String> = vp
+                                .tests
+                                .iter()
+                                .filter(|te| !(wants_test_artifact && te.test_name == target_short && te.path == target_path))
+                                .map(|te| {
+                                    let loc = if te.line > 0 { format!("{}:{}", te.path, te.line) } else { te.path.clone() };
+                                    format!("{loc} ({}) [{}, {}]", te.test_name, te.grade, te.run_status)
+                                })
+                                .collect();
+                            test_line = if formatted.is_empty() { None } else { Some(formatted.join(", ")) };
+                        } else if test_line.is_none() && !wants_test_artifact {
+                            test_line = vp.coverage_gap.clone();
+                        }
+                        verify_plan = Some(vp);
+                    }
+                }
+            }
+            // When code search abstained on a missing hard platform anchor (e.g. `wasm`),
+            // suppress unrelated journal notes (e.g. a Typst timing benchmark) so only
+            // notes actually discussing that missing anchor appear as `LEAD`.
+            let missing_hard_anchors: Vec<String> = exp
+                .explain
+                .as_ref()
+                .map(|e| {
+                    e.unsupported_concepts
+                        .iter()
+                        .filter(|c| memorycastle::code::is_hard_platform_anchor(c))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            if exp.abstained && !missing_hard_anchors.is_empty() && best_note.is_some() {
+                let note_hay = format!(
+                    "{} {} {}",
+                    best_note.as_ref().map(|c| c.title.as_str()).unwrap_or(""),
+                    best_note.as_ref().and_then(|c| c.decision.as_deref()).unwrap_or(""),
+                    best_note.as_ref().map(|c| c.meta.invariant.as_str()).unwrap_or("")
+                )
+                .to_ascii_lowercase();
+                let mentions_anchor = missing_hard_anchors.iter().any(|a| {
+                    note_hay.contains(a) || (a == "wasm" && note_hay.contains("webassembly"))
+                });
+                if !mentions_anchor {
+                    keep_line = None;
+                    source_id = None;
+                    best_note = None;
+                    missing_files_lead.clear();
+                }
+            }
+            // When a journal override was rejected because the note describes a different
+            // action (e.g. `startTransfer` vs `is_rush_transfer_in_progress`), omit the
+            // unrelated KEEP note unless it actually mentions the selected source target.
+            if override_reason.is_some_and(|r| r.starts_with("action_mismatch")) && best_note.is_some() {
+                let pre_short = exp.nodes.first().map(|n| n.name.rsplit("::").next().unwrap_or(&n.name)).unwrap_or("");
+                let note_hay = format!(
+                    "{} {} {}",
+                    best_note.as_ref().map(|c| c.title.as_str()).unwrap_or(""),
+                    best_note.as_ref().and_then(|c| c.decision.as_deref()).unwrap_or(""),
+                    best_note.as_ref().map(|c| c.meta.invariant.as_str()).unwrap_or("")
+                )
+                .to_ascii_lowercase();
+                if pre_short.is_empty() || !note_hay.contains(&pre_short.to_ascii_lowercase()) {
+                    keep_line = None;
+                    source_id = None;
+                    best_note = None;
+                    missing_files_lead.clear();
+                }
+            }
+            let abstain_msg = if exp.abstained && best_note.is_none() && inspect.is_none() {
+                exp.explain.as_ref().map(|e| e.stop_reason.clone())
+            } else {
+                None
+            };
+            let next = if let Some(ref msg) = abstain_msg {
+                format!("abstained ({msg}); verify repository scope or supply concrete domain symbols")
+            } else if keep_line.is_none() && inspect.is_none() {
+                "run `memcastle explore <subsystem>` with narrower code terms".to_string()
+            } else if let Some(sid) = &source_id {
+                let has_real_test = test_line.as_deref().is_some_and(|t| !t.starts_with("coverage unknown"));
+                if has_real_test {
+                    format!("run `memcastle show {sid}` for full evidence and verify the test above before editing")
+                } else {
+                    format!("run `memcastle show {sid}` for full evidence before editing")
+                }
+            } else {
+                "no journal decision found; inspect the code span above and record a decision if behavior changes".to_string()
+            };
+
+            if cli.profile {
+                eprintln!(
+                    "profile: brief refresh_ms={refresh_ms:.1} query_ms={:.1} total_ms={:.1} hits={} explore_nodes={}",
+                    t_q.elapsed().as_secs_f64() * 1000.0,
+                    t_total.elapsed().as_secs_f64() * 1000.0,
+                    usize::from(best_note.is_some()),
+                    exp.nodes.len()
+                );
+            }
+            let out_explain = explain.then(|| exp.explain.clone()).flatten();
+            if cli.json {
+                let mut obj = serde_json::json!({
+                    "task": task,
+                    "keep": keep_line.as_ref().map(|(l, t)| serde_json::json!({"label": l, "text": t})),
+                    "source": source_id,
+                    "inspect": inspect,
+                    "verify": test_line,
+                    "measured": measured_line,
+                    "conflicts": conflicts,
+                    "abstained": abstain_msg.is_some(),
+                    "next": next,
+                });
+                if !missing_files_lead.is_empty() {
+                    obj.as_object_mut().unwrap().insert("missing_files".into(), serde_json::to_value(&missing_files_lead)?);
+                }
+                if !exp.alternatives.is_empty() {
+                    obj.as_object_mut().unwrap().insert("alternatives".into(), serde_json::to_value(&exp.alternatives)?);
+                }
+                if let Some(ex) = &out_explain {
+                    obj.as_object_mut().unwrap().insert("explain".into(), serde_json::to_value(ex)?);
+                }
+                if explain {
+                    let pre_j = exp.nodes.first().map(|n| format!("{} ({}:{})", n.name, n.path, n.line)).unwrap_or_else(|| "none".to_string());
+                    let post_j = inspect.as_deref().map(|i| i.split(" | ").next().unwrap_or(i).split(" -> ").next().unwrap_or(i)).unwrap_or("none");
+                    let j_override = best_note.is_some() && exp.nodes.first().is_some_and(|n| !post_j.starts_with(&n.name));
+                    let prop_s = proposed_override.as_deref().unwrap_or("none");
+                    let why_s = override_reason.unwrap_or("none");
+                    obj.as_object_mut().unwrap().insert("candidate_trace".into(), serde_json::json!({
+                        "pre_journal_top": pre_j,
+                        "proposed_override": prop_s,
+                        "journal_override": j_override,
+                        "override_reason": why_s,
+                        "final": post_j,
+                    }));
+                    if let Some(vp) = &verify_plan {
+                        obj.as_object_mut().unwrap().insert("verify_plan".into(), serde_json::to_value(vp)?);
+                    }
+                    if let Some(gr) = &guard_report {
+                        obj.as_object_mut().unwrap().insert("guard_report".into(), serde_json::to_value(gr)?);
+                    }
+                }
+                println!("{}", obj);
+            } else {
+                if let Some((label, text)) = &keep_line {
+                    let tag = source_id.as_ref().map(|s| format!("  [SOURCE {s}]")).unwrap_or_default();
+                    if exp.abstained && !missing_files_lead.is_empty() {
+                        println!("LEAD {text} (missing implementation file(s): {}){tag}", missing_files_lead.join(", "));
+                    } else {
+                        println!("{label} {text}{tag}");
+                    }
+                }
+                if !exp.abstained && !missing_files_lead.is_empty() {
+                    println!("MISSING_SOURCE {}", missing_files_lead.join(", "));
+                }
+                if exp.alternatives.len() > 1 {
+                    println!("AMBIGUOUS {}", exp.alternatives.join(", "));
+                }
+                for c in &conflicts {
+                    println!("CONFLICT {} declares contradicts: {}", c.source_id, c.contradicts);
+                }
+                if let Some(ins) = &inspect {
+                    println!("INSPECT {ins}");
+                }
+                if let Some(t) = &test_line {
+                    println!("VERIFY {t}");
+                }
+                if let Some(m) = &measured_line {
+                    println!("MEASURED {m}");
+                }
+                println!("NEXT {next}");
+                if let Some(ex) = &out_explain {
+                    println!("EXPLAIN stop={}", ex.stop_reason);
+                    if !ex.scope_constraints.is_empty() {
+                        println!("  scopes: {}", ex.scope_constraints.join(", "));
+                    }
+                    if !ex.matched_concepts.is_empty() {
+                        println!("  matched: {}", ex.matched_concepts.join(", "));
+                    }
+                    if !ex.unsupported_concepts.is_empty() {
+                        println!("  unsupported: {}", ex.unsupported_concepts.join(", "));
+                    }
+                    if !ex.supporting_edges.is_empty() {
+                        println!("  edges: {}", ex.supporting_edges.join("; "));
+                    }
+                    if !ex.missing_stages.is_empty() {
+                        println!("  missing_stages: {}", ex.missing_stages.join(", "));
+                    }
+                    if !ex.rejected_alternatives.is_empty() {
+                        println!("  rejected: {}", ex.rejected_alternatives.join("; "));
+                    }
+                    if !ex.sem_deltas.is_empty() {
+                        println!("  sem_deltas: {}", ex.sem_deltas.join("; "));
+                    }
+                }
+                if explain {
+                    let pre_j = exp.nodes.first().map(|n| format!("{} ({}:{})", n.name, n.path, n.line)).unwrap_or_else(|| "none".to_string());
+                    let post_j = inspect.as_deref().map(|i| i.split(" | ").next().unwrap_or(i).split(" -> ").next().unwrap_or(i)).unwrap_or("none");
+                    let j_override = best_note.is_some() && exp.nodes.first().is_some_and(|n| !post_j.starts_with(&n.name));
+                    let prop_s = proposed_override.as_deref().unwrap_or("none");
+                    let why_s = override_reason.unwrap_or("none");
+                    println!("  candidate_trace: pre_journal_top={pre_j} proposed_override={prop_s} journal_override={j_override} override_reason={why_s} final={post_j}");
+                    if let Some(vp) = &verify_plan {
+                        for te in &vp.tests {
+                            let al = te.assertion_loc.as_deref().unwrap_or("none");
+                            println!("  verify_evidence: {} [{} / {}] path={} assert={al}", te.test_name, te.grade, te.run_status, te.call_path.join(" -> "));
+                        }
+                        if !vp.uncovered_guarantees.is_empty() {
+                            println!("  uncovered_guarantees: {}", vp.uncovered_guarantees.join(", "));
+                        }
+                        if let Some(gap) = &vp.coverage_gap {
+                            println!("  coverage_gap: {gap}");
+                        }
+                    }
+                }
+            }
+        }
+        Cmd::Impact { diff: _, base, compact } => {
+            let pid = ctx.require_project()?.id;
+            let root = ctx.repo.as_ref().map(|r| r.code_root().to_path_buf()).ok_or("not in a git repository")?;
+            memorycastle::code::refresh(&mut ctx.conn, pid, &root)?;
+            let mut args = vec!["diff", "-U0"];
+            if let Some(ref b) = base {
+                args.push(b.as_str());
+            } else {
+                args.push("HEAD");
+            }
+            let output = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&root)
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let mut changes: Vec<(String, Vec<u32>)> = Vec::new();
+            let mut cur_file: Option<String> = None;
+            for line in stdout.lines() {
+                if let Some(p) = line.strip_prefix("+++ b/") {
+                    cur_file = Some(p.trim().to_string());
+                    if !changes.iter().any(|(f, _)| f == p.trim()) {
+                        changes.push((p.trim().to_string(), Vec::new()));
+                    }
+                } else if line.starts_with("@@ ") {
+                    if let Some(cf) = &cur_file {
+                        // Format: @@ -a,b +c,d @@
+                        if let Some(plus) = line.split_whitespace().find(|t| t.starts_with('+')) {
+                            let start_s = plus.trim_start_matches('+').split(',').next().unwrap_or("");
+                            if let Ok(ln) = start_s.parse::<u32>() {
+                                if let Some((_, lines)) = changes.iter_mut().find(|(f, _)| f == cf) {
+                                    lines.push(ln.max(1));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if changes.is_empty() {
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&store::ImpactReport::default())?);
+                } else {
+                    println!("no diff changes detected");
+                }
+                return Ok(());
+            }
+            graph::ensure_links(&mut ctx.conn, pid)?;
+            let report = store::impact_for_changes(&ctx.conn, pid, &changes)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("FILES {}", report.files.join(", "));
+                if !report.affected_defs.is_empty() {
+                    if compact && report.affected_defs.len() > 5 {
+                        println!("DEFS {}, +{} more", report.affected_defs[..5].join(", "), report.affected_defs.len() - 5);
+                    } else {
+                        println!("DEFS {}", report.affected_defs.join(", "));
+                    }
+                }
+                for (src, inv) in &report.invariants {
+                    println!("INVARIANT {inv}  [SOURCE {src}]");
+                }
+                for (src, rej) in &report.rejected {
+                    println!("REJECTED {rej}  [SOURCE {src}]");
+                }
+                if !report.tests.is_empty() {
+                    println!("TESTS {}", report.tests.join(", "));
+                }
+                if report.notes.is_empty() {
+                    println!("NOTES none linked to changed files/definitions");
+                } else if compact {
+                    let shown = report.notes.len().min(3);
+                    for n in report.notes.iter().take(shown) {
+                        let st = if n.status.is_empty() { String::new() } else { format!(" ({})", n.status) };
+                        println!("NOTE {}{st}  {}", n.source_id, n.title);
+                    }
+                    if report.notes.len() > shown {
+                        println!("+{} more notes omitted (omit --compact for full list)", report.notes.len() - shown);
+                    }
+                } else {
+                    for n in &report.notes {
+                        let st = if n.status.is_empty() { String::new() } else { format!(" ({})", n.status) };
+                        println!("NOTE {}{st}  {}", n.source_id, n.title);
+                    }
+                }
+            }
+        }
+        Cmd::State { subsystem } => {
+            let pid = ctx.require_project()?.id;
+            let st = store::subsystem_state(&ctx.conn, pid, &subsystem)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                println!("STATE {}  (matched by {})", st.subsystem, st.matched_by);
+                let show_group = |label: &str, items: &[store::StateEntry]| {
+                    if !items.is_empty() {
+                        println!("\n{label}");
+                        for e in items {
+                            let tag = if e.status.is_empty() { String::new() } else { format!(" [{}]", e.status) };
+                            println!("  - {}{tag}  {}", e.summary, format!("(SOURCE {})", e.source_id));
+                        }
+                    }
+                };
+                show_group("ACTIVE", &st.active);
+                show_group("PROPOSED", &st.proposed);
+                show_group("REJECTED / ABANDONED", &st.rejected);
+                show_group("SUPERSEDED", &st.superseded);
+                if !st.measurements.is_empty() {
+                    println!("\nMEASUREMENTS");
+                    for (src, m) in &st.measurements {
+                        println!("  - {m}  (SOURCE {src})");
+                    }
+                }
+                if !st.open_items.is_empty() {
+                    println!("\nOPEN");
+                    for (src, o) in &st.open_items {
+                        println!("  - {o}  (SOURCE {src})");
+                    }
+                }
+                let conflicts = store::detect_conflicts(&ctx.conn, pid, Some(&subsystem))?;
+                if !conflicts.is_empty() {
+                    println!("\nCONFLICTS");
+                    for c in &conflicts {
+                        println!("  - {} contradicts {}  ({})", c.source_id, c.contradicts, c.path);
+                    }
+                }
+                if st.active.is_empty() && st.proposed.is_empty() && st.rejected.is_empty() && st.superseded.is_empty() {
+                    println!("no notes matched subsystem '{subsystem}'");
+                }
+            }
+        }
+        Cmd::Flow { value, in_file, limit } => {
+            let pid = ctx.require_project()?.id;
+            let root = ctx.repo.as_ref().map(|r| r.code_root().to_path_buf()).ok_or("not in a git repository")?;
+            memorycastle::code::refresh(&mut ctx.conn, pid, &root)?;
+            let events = memorycastle::code::ownership_flow(&ctx.conn, pid, &root, &value, in_file.as_deref(), limit)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&events)?);
+            } else if events.is_empty() {
+                println!("no ownership/cost events found for '{value}' (static scan)");
+            } else {
+                println!("FLOW {value} ({} static events; hypotheses until measured)", events.len());
+                for ev in &events {
+                    println!("  {}:{}  [{}] {}  — {}", ev.path, ev.line, ev.kind, ev.snippet, ev.note);
+                }
+            }
+        }
+        Cmd::Clusters { cpm, gamma } => {
+            let pid = ctx.require_project()?.id;
+            let root = ctx.repo.as_ref().map(|r| r.code_root().to_path_buf());
+            if let Some(ref r) = root {
+                memorycastle::code::refresh(&mut ctx.conn, pid, r)?;
+            }
+            if cpm {
+                let edges = memorycastle::code::resolve_call_edges_map_at(&ctx.conn, pid, root.as_deref())?;
+                let mut f_to_id: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+                let mut id_to_f: Vec<String> = Vec::new();
+                let mut intern = |f: String| -> u32 {
+                    if let Some(&id) = f_to_id.get(&f) { return id; }
+                    let id = id_to_f.len() as u32;
+                    f_to_id.insert(f.clone(), id);
+                    id_to_f.push(f);
+                    id
+                };
+                let mut wmap: std::collections::BTreeMap<(u32, u32), f64> = std::collections::BTreeMap::new();
+                for (src, _caller, _cl, dst, _callee, _dl) in edges {
+                    let a = intern(src);
+                    let b = intern(dst);
+                    if a != b {
+                        let key = if a < b { (a, b) } else { (b, a) };
+                        *wmap.entry(key).or_insert(0.0) += 1.0;
+                    }
+                }
+                let undir: Vec<(u32, u32, f64)> = wmap.into_iter().map(|((a, b), w)| (a, b, w)).collect();
+                let (comm, score) = memorycastle::graph_math::detect_communities_cpm(id_to_f.len(), &undir, gamma, 42, 20);
+                let mut groups: std::collections::BTreeMap<u32, Vec<String>> = std::collections::BTreeMap::new();
+                for (i, &c) in comm.iter().enumerate() {
+                    groups.entry(c).or_default().push(id_to_f[i].clone());
+                }
+                let mut out: Vec<(u32, Vec<String>)> = groups.into_iter().filter(|(_, v)| v.len() >= 2).collect();
+                out.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
+                if cli.profile {
+                    eprintln!("profile: clusters mode=cpm gamma={gamma} score={score:.2} files={} communities={}", id_to_f.len(), out.len());
+                }
+                if cli.json {
+                    let items: Vec<_> = out.iter().map(|(cid, files)| serde_json::json!({"id": cid, "size": files.len(), "files": files})).collect();
+                    println!("{}", serde_json::to_string_pretty(&serde_json::json!({"method": "cpm", "gamma": gamma, "cpm_score": score, "communities": items}))?);
+                } else {
+                    println!("CPM COMMUNITIES (gamma={gamma}, score={score:.2}, {} groups with >=2 files)", out.len());
+                    for (cid, files) in out.iter().take(15) {
+                        let sample: Vec<&str> = files.iter().take(3).map(|s| s.as_str()).collect();
+                        println!("  cpm:{cid}  files={}  {}", files.len(), sample.join(", "));
+                    }
+                }
+                return Ok(());
+            }
+            let cls = memorycastle::code::clusters(&ctx.conn, pid)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&cls)?);
+            } else if cls.is_empty() {
+                println!("no indexed files found for clustering");
+            } else {
+                for c in &cls {
+                    let hubs = if c.hubs.is_empty() { String::new() } else { format!("  hubs: {}", c.hubs.join(", ")) };
+                    println!("{}  files={} defs={} internal={} out={} in={}{hubs}", c.id, c.files, c.defs, c.internal_calls, c.outgoing_calls, c.incoming_calls);
+                }
+            }
+        }
+        Cmd::Links { target, at, context, once, all, for_task, task, compact, depth } => {
+            let t_links = std::time::Instant::now();
             let pid = ctx.require_project()?.id;
             // A line inside a file: the enclosing definition is the unit the
             // agent is editing, so notes about it come first and the file's
@@ -1722,20 +3130,24 @@ fn run(cli: Cli) -> Result<()> {
                     }
                 }
             }
-            // Every lookup counts as shown this session, so the hooks' `--once`
-            // calls do not print again what the agent just asked for.
-            if let Some(sid) = store::current_session(&ctx.conn, pid)? {
-                let key = format!("links:{sid}:{target}");
-                if once && memorycastle::db::meta_get(&ctx.conn, &key)?.is_some() {
-                    return Ok(());
-                }
+            // Track lookups by session; `--once` suppresses unchanged notes
+            // using content fingerprints, while reissuing any note whose
+            // content changed since it was last delivered.
+            let sid = store::current_session(&ctx.conn, pid)?;
+            let target_key = sid.as_ref().map(|s| format!("links:{s}:{target}"));
+            let target_seen_before = match &target_key {
+                Some(k) => memorycastle::db::meta_get(&ctx.conn, k)?.is_some(),
+                None => false,
+            };
+            if let Some(k) = &target_key {
                 if !memorycastle::db::is_readonly(&ctx.conn) {
-                    memorycastle::db::meta_set(&ctx.conn, &key, "1")?;
+                    memorycastle::db::meta_set(&ctx.conn, k, "1")?;
                 }
             }
             graph::ensure_links(&mut ctx.conn, pid)?;
-            if let Some(r) = ctx.repo.as_ref().map(|r| r.code_root().to_path_buf()) {
-                memorycastle::code::refresh(&mut ctx.conn, pid, &r)?;
+            let root = ctx.repo.as_ref().map(|r| r.code_root().to_path_buf());
+            if let Some(ref r) = root {
+                memorycastle::code::refresh(&mut ctx.conn, pid, r)?;
             }
             let kind = if target.ends_with(".md") && target.contains('/') { graph::Kind::Note } else if memorycastle::code::is_file_target(&ctx.conn, pid, &target)? { graph::Kind::File } else { graph::Kind::Symbol };
             // A qualified name (`render::search`) is one definition: its
@@ -1892,7 +3304,57 @@ fn run(cli: Cli) -> Result<()> {
                     }
                 }
             }
-            if cli.json {
+            let transitive = if depth > 1 {
+                let seeds: Vec<String> = if defs.is_empty() {
+                    vec![target.clone()]
+                } else {
+                    defs.iter().map(|d| d.name.clone()).collect()
+                };
+                Some(memorycastle::code::transitive_calls_bounded(&ctx.conn, pid, &seeds, depth, 16)?)
+            } else {
+                None
+            };
+            if cli.json && compact {
+                let root = ctx.repo.as_ref().map(|r| r.root.clone());
+                let read_ref = defs.first().map(|d| {
+                    let span = root.as_ref().and_then(|r| memorycastle::code::current_span(&ctx.conn, pid, r, d).ok().flatten());
+                    match span {
+                        Some((a, b)) if b > a => format!("{}:{a}-{b} → {}", d.path, d.name),
+                        Some((a, _)) => format!("{}:{a} → {}", d.path, d.name),
+                        None => format!("{} → {}", d.path, d.name),
+                    }
+                });
+                let cap = if kind == graph::Kind::File && judge_model.is_none() { memorycastle::limits::LINKS_NOTES } else { notes.len() };
+                let mut items = Vec::new();
+                for n in notes.iter().take(cap) {
+                    let meta = store::note_meta(&ctx.conn, n.id)?;
+                    let keep_text = if !meta.invariant.is_empty() {
+                        meta.invariant.clone()
+                    } else if let Some(d) = store::decision_sentence(&ctx.conn, n.id)? {
+                        d
+                    } else {
+                        n.title.clone()
+                    };
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("source".into(), serde_json::json!(store::source_id_for(&meta.slug, &n.path)));
+                    obj.insert("keep".into(), serde_json::json!(keep_text));
+                    if !meta.status.is_empty() { obj.insert("status".into(), serde_json::json!(meta.status)); }
+                    if let Some(sup) = &n.superseded_by { obj.insert("superseded_by".into(), serde_json::json!(sup)); }
+                    if let Some(r) = &read_ref { obj.insert("read".into(), serde_json::json!(r)); }
+                    if !meta.tests.is_empty() { obj.insert("tests".into(), serde_json::json!(meta.tests)); }
+                    items.push(serde_json::Value::Object(obj));
+                }
+                let mut out_obj = serde_json::json!({"items": items});
+                if notes.len() > cap {
+                    out_obj.as_object_mut().unwrap().insert("omitted".into(), serde_json::json!(notes.len() - cap));
+                }
+                if let Some(tr) = &transitive {
+                    let m = out_obj.as_object_mut().unwrap();
+                    m.insert("transitive".into(), serde_json::to_value(&tr.hops)?);
+                    m.insert("transitive_omitted".into(), serde_json::json!(tr.omitted));
+                }
+                println!("{out_obj}");
+            } else if cli.json {
                 // Callers and callees per definition, every one with its score.
                 let mut calls = Vec::with_capacity(defs.len());
                 for d in &defs {
@@ -1906,11 +3368,139 @@ fn run(cli: Cli) -> Result<()> {
                         .collect();
                     calls.push(serde_json::json!({"path": d.path, "line": d.line, "name": d.name, "callers": callers, "callees": callees}));
                 }
+                let mut note_json = Vec::with_capacity(notes.len());
+                for n in &notes {
+                    let meta = store::note_meta(&ctx.conn, n.id)?;
+                    let source_id = store::source_id_for(&meta.slug, &n.path);
+                    let mut obj = serde_json::to_value(n)?;
+                    if let Some(map) = obj.as_object_mut() {
+                        map.insert("source_id".into(), serde_json::json!(source_id));
+                        map.insert("fingerprint".into(), serde_json::json!(meta.fingerprint));
+                        if !meta.scope.is_empty() { map.insert("scope".into(), serde_json::json!(meta.scope)); }
+                        if !meta.invariant.is_empty() { map.insert("invariant".into(), serde_json::json!(meta.invariant)); }
+                        if !meta.tests.is_empty() { map.insert("tests".into(), serde_json::json!(meta.tests)); }
+                        if !meta.evidence.is_empty() { map.insert("evidence".into(), serde_json::json!(meta.evidence)); }
+                    }
+                    note_json.push(obj);
+                }
                 let sites = match (ctx.repo.as_ref().map(|r| r.root.clone()), context) {
                     (Some(r), true) => memorycastle::spans::context(&ctx.conn, pid, &r, &defs, true)?,
                     _ => Vec::new(),
                 };
-                println!("{}", serde_json::json!({"notes": notes, "definitions": defs, "calls": calls, "context": sites, "code": facts}));
+                let mut root_obj = serde_json::json!({"notes": note_json, "definitions": defs, "calls": calls, "context": sites, "code": facts});
+                if let Some(tr) = &transitive {
+                    if let Some(map) = root_obj.as_object_mut() {
+                        map.insert("transitive".into(), serde_json::to_value(&tr.hops)?);
+                        map.insert("transitive_omitted".into(), serde_json::json!(tr.omitted));
+                    }
+                }
+                println!("{root_obj}");
+            } else if compact {
+                let root = ctx.repo.as_ref().map(|r| r.root.clone());
+                let note_ids: Vec<i64> = notes.iter().map(|n| n.id).collect();
+                let fps = store::note_fingerprints(&ctx.conn, &note_ids)?;
+                let shown_before = match &sid {
+                    Some(s) if once => memorycastle::gate::notes_shown_fingerprints(&ctx.conn, s)?,
+                    _ => std::collections::HashMap::new(),
+                };
+                // With `--once`, suppress completely when this target was
+                // already looked up and no linked note changed its fingerprint.
+                let any_changed = notes.iter().any(|n| {
+                    let cur = fps.get(&n.id).map(String::as_str).unwrap_or("");
+                    shown_before.get(&n.id).map(String::as_str) != Some(cur)
+                });
+                if once && target_seen_before && !any_changed {
+                    return Ok(());
+                }
+                if notes.is_empty() && defs.is_empty() {
+                    println!("no notes link to {target}");
+                    if let Some(l) = memorycastle::code::nearest_line(&ctx.conn, pid, &target)? {
+                        println!("TRY {l}");
+                    }
+                    return Ok(());
+                }
+                let read_ref = defs.first().map(|d| {
+                    let span = root.as_ref().and_then(|r| memorycastle::code::current_span(&ctx.conn, pid, r, d).ok().flatten());
+                    match span {
+                        Some((a, b)) if b > a => format!("{}:{a}-{b} → {}", d.path, d.name),
+                        Some((a, _)) => format!("{}:{a} → {}", d.path, d.name),
+                        None => format!("{} → {}", d.path, d.name),
+                    }
+                });
+                let cap = if kind == graph::Kind::File && judge_model.is_none() { memorycastle::limits::LINKS_NOTES } else { notes.len() };
+                let mut delivered = Vec::new();
+                let mut blocks = Vec::new();
+                for n in notes.iter().take(cap) {
+                    let cur_fp = fps.get(&n.id).cloned().unwrap_or_default();
+                    if once && shown_before.get(&n.id).map(String::as_str) == Some(cur_fp.as_str()) {
+                        continue;
+                    }
+                    let meta = store::note_meta(&ctx.conn, n.id)?;
+                    let label = match meta.status.as_str() {
+                        "rejected" => "REJECTED",
+                        "abandoned" => "ABANDONED",
+                        "superseded" => "SUPERSEDED",
+                        _ if n.superseded_by.is_some() => "SUPERSEDED",
+                        _ => "KEEP",
+                    };
+                    let keep_text = if !meta.invariant.is_empty() {
+                        meta.invariant.clone()
+                    } else if let Some(d) = store::decision_sentence(&ctx.conn, n.id)? {
+                        d
+                    } else {
+                        n.title.clone()
+                    };
+                    let mut lines = Vec::new();
+                    lines.push(format!("{label} {keep_text}"));
+                    if let Some(sup) = &n.superseded_by {
+                        lines.push(format!("SUPERSEDED_BY {sup}"));
+                    } else if !meta.status.is_empty() && meta.status != "rejected" && meta.status != "abandoned" {
+                        lines.push(format!("STATUS {}", meta.status));
+                    }
+                    if let Some(r) = &read_ref {
+                        lines.push(format!("READ {r}"));
+                    }
+                    if !meta.tests.is_empty() {
+                        lines.push(format!("TEST {}", meta.tests.join(", ")));
+                    }
+                    let src_id = store::source_id_for(&meta.slug, &n.path);
+                    lines.push(format!("SOURCE {src_id}"));
+                    blocks.push(lines.join("\n"));
+                    delivered.push((n.id, cur_fp));
+                }
+                if blocks.is_empty() && !once {
+                    if let Some(r) = &read_ref {
+                        println!("READ {r}");
+                    } else {
+                        println!("no notes link to {target}");
+                    }
+                } else if !blocks.is_empty() {
+                    println!("{}", blocks.join("\n\n"));
+                }
+                if let Some(tr) = &transitive {
+                    if !tr.hops.is_empty() {
+                        println!("\nTRANSITIVE (call edges only, depth {depth})");
+                        for h in &tr.hops {
+                            let (src_n, dst_n) = if h.direction == "caller" {
+                                (&h.name, &h.via)
+                            } else {
+                                (&h.via, &h.name)
+                            };
+                            println!("  hop {} {src_n} --[{}]--> {dst_n}  ({}:{})", h.hop, h.edge_kind, h.path, h.line);
+                        }
+                        if tr.omitted > 0 {
+                            println!("  +{} more omitted", tr.omitted);
+                        }
+                    }
+                }
+                if let Some(s) = &sid {
+                    memorycastle::gate::mark_notes_shown_fp(&ctx.conn, s, delivered.into_iter())?;
+                }
+                let shown: Vec<i64> = notes.iter().take(cap).map(|n| n.id).collect();
+                store::record_served_notes(&ctx.conn, pid, &shown, "links")?;
+                if cli.profile {
+                    eprintln!("profile: links mode={} total_ms={:.1} defs={} notes={} depth={depth}", if compact { "compact" } else { "full" }, t_links.elapsed().as_secs_f64() * 1000.0, defs.len(), shown.len());
+                }
             } else if notes.is_empty() && defs.is_empty() && judge_model.is_none() && task_left_out.is_none() {
                 println!("no notes link to {target}");
                 for f in &facts {
@@ -2006,18 +3596,26 @@ fn run(cli: Cli) -> Result<()> {
                     out.push_str(&format!("{n} notes about {target} that do not match the task left out (links {target} lists them)\n"));
                 }
                 // A hook's lookup (`--once`) names a note it already printed
-                // this session in one line: the same trackers came back under
-                // every file edited (one RushTex session printed `progress.md`
-                // 54 times). Compaction clears the record with the gate's.
-                let sid = store::current_session(&ctx.conn, pid)?;
+                // this session in one line unless its content changed since
+                // then (different fingerprint). Compaction clears the record.
+                let note_ids: Vec<i64> = notes.iter().take(cap).map(|n| n.id).collect();
+                let fps = store::note_fingerprints(&ctx.conn, &note_ids)?;
                 let shown_before = match &sid {
-                    Some(s) if once => memorycastle::gate::notes_shown(&ctx.conn, s)?,
-                    _ => std::collections::HashSet::new(),
+                    Some(s) if once => memorycastle::gate::notes_shown_fingerprints(&ctx.conn, s)?,
+                    _ => std::collections::HashMap::new(),
                 };
+                let any_changed = notes.iter().take(cap).any(|n| {
+                    let cur = fps.get(&n.id).map(String::as_str).unwrap_or("");
+                    shown_before.get(&n.id).map(String::as_str) != Some(cur)
+                });
+                if once && target_seen_before && !any_changed {
+                    return Ok(());
+                }
                 let mut again = Vec::new();
                 let mut i = 0usize;
                 for n in notes.iter().take(cap) {
-                    if shown_before.contains(&n.id) {
+                    let cur_fp = fps.get(&n.id).map(String::as_str).unwrap_or("");
+                    if once && shown_before.get(&n.id).map(String::as_str) == Some(cur_fp) {
                         again.push(n.path.rsplit('/').next().unwrap_or(&n.path).to_string());
                         continue;
                     }
@@ -2077,7 +3675,8 @@ fn run(cli: Cli) -> Result<()> {
                     out.push_str(&format!("   shown earlier this session: {}\n", again.join(", ")));
                 }
                 if let Some(s) = &sid {
-                    memorycastle::gate::mark_notes_shown(&ctx.conn, s, notes.iter().take(cap).map(|n| n.id))?;
+                    let items = notes.iter().take(cap).map(|n| (n.id, fps.get(&n.id).cloned().unwrap_or_default()));
+                    memorycastle::gate::mark_notes_shown_fp(&ctx.conn, s, items)?;
                 }
                 if notes.len() > cap {
                     out.push_str(&format!("   +{} more notes name {target}; `links {target} --at <line>` shows the ones about that definition\n", notes.len() - cap));
@@ -2091,6 +3690,9 @@ fn run(cli: Cli) -> Result<()> {
                 // read of it afterwards counts as opened in the label log.
                 let shown: Vec<i64> = notes.iter().take(cap).map(|n| n.id).collect();
                 store::record_served_notes(&ctx.conn, pid, &shown, "links")?;
+                if cli.profile {
+                    eprintln!("profile: links mode={} total_ms={:.1} defs={} notes={} depth={depth}", if compact { "compact" } else { "full" }, t_links.elapsed().as_secs_f64() * 1000.0, defs.len(), shown.len());
+                }
                 if context {
                     if let Some(r) = &root {
                         for line in memorycastle::spans::context(&ctx.conn, pid, r, &defs, all)? {
@@ -2183,7 +3785,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
-        Cmd::Graph { dir, code, full } => {
+        Cmd::Graph { dir, code, full, no_mentions, calls } => {
             let pid = ctx.require_project()?.id;
             let t = std::time::Instant::now();
             let built = graph::ensure_links(&mut ctx.conn, pid)?;
@@ -2199,7 +3801,11 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 None
             };
-            let g = graph::build(&ctx.conn, pid, root.as_deref())?;
+            let t_build = std::time::Instant::now();
+            let g = graph::build_with_options(&ctx.conn, pid, root.as_deref(), !no_mentions, calls)?;
+            let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
+            let mentions_exported = g.edges.iter().filter(|e| e.kind == "mentions").count();
+            let calls_exported = g.edges.iter().filter(|e| e.kind == "calls").count();
             let dir = match dir {
                 Some(d) => d,
                 None => ctx.repo.as_ref().map(|r| r.root.join("memorycastle/graph")).ok_or("not inside a git repository; pass --dir")?,
@@ -2210,10 +3816,20 @@ fn run(cli: Cli) -> Result<()> {
             let symbols = g.nodes.iter().filter(|n| n.kind == "symbol").count();
             let missing_files = g.nodes.iter().filter(|n| n.kind == "file" && !n.exists).count();
             let unlocated = g.nodes.iter().filter(|n| n.kind == "symbol" && !n.exists).count();
+            if cli.profile {
+                eprintln!(
+                    "profile: graph build_ms={build_ms:.1} total_ms={:.1} nodes={} edges={} mentions={} calls={} bytes={bytes}",
+                    t.elapsed().as_secs_f64() * 1000.0,
+                    g.nodes.len(),
+                    g.edges.len(),
+                    mentions_exported,
+                    calls_exported
+                );
+            }
             if cli.json {
-                println!("{}", serde_json::json!({"dir": dir, "notes": notes, "files": files, "symbols": symbols, "missing_files": missing_files, "unlocated_symbols": unlocated, "edges": g.edges.len(), "communities": g.communities, "bytes": bytes, "ms": t.elapsed().as_secs_f64() * 1000.0, "links_built": built, "code": code_stats}));
+                println!("{}", serde_json::json!({"dir": dir, "notes": notes, "files": files, "symbols": symbols, "missing_files": missing_files, "unlocated_symbols": unlocated, "edges": g.edges.len(), "mentions": mentions_exported, "calls": calls_exported, "communities": g.communities, "bytes": bytes, "ms": t.elapsed().as_secs_f64() * 1000.0, "links_built": built, "code": code_stats}));
             } else {
-                println!("{}: {notes} notes, {files} files ({missing_files} not in the checkout), {symbols} symbols ({unlocated} not found in the files their notes name), {} edges, {} communities; {:.1} KB in {:.1} ms", dir.display(), g.edges.len(), g.communities, bytes as f64 / 1024.0, t.elapsed().as_secs_f64() * 1000.0);
+                println!("{}: {notes} notes, {files} files ({missing_files} not in the checkout), {symbols} symbols ({unlocated} not found in the files their notes name), {} edges ({mentions_exported} mentions, {calls_exported} calls), {} communities; {:.1} KB in {:.1} ms", dir.display(), g.edges.len(), g.communities, bytes as f64 / 1024.0, t.elapsed().as_secs_f64() * 1000.0);
             }
         }
         Cmd::Export { dir } => {
@@ -2224,6 +3840,22 @@ fn run(cli: Cli) -> Result<()> {
             };
             let n = store::export(&ctx.conn, pid, &root)?;
             println!("wrote {n} notes into {}", root.display());
+        }
+        Cmd::ImportEdges { file, source } => {
+            let pid = ctx.require_project()?.id;
+            let text = std::fs::read_to_string(&file)?;
+            let (imported, skipped) = memorycastle::code::import_compiler_edges(&mut ctx.conn, pid, &text, &source)?;
+            let counts = memorycastle::code::edge_source_counts(&ctx.conn, pid)?;
+            if cli.json {
+                println!("{}", serde_json::json!({
+                    "imported": imported,
+                    "skipped": skipped,
+                    "sources": counts.iter().map(|(s, n)| serde_json::json!({"source": s, "count": n})).collect::<Vec<_>>(),
+                }));
+            } else {
+                let summary: Vec<String> = counts.iter().map(|(s, n)| format!("{s}={n}")).collect();
+                println!("imported {imported} edge(s), skipped {skipped} (sources: {})", summary.join(", "));
+            }
         }
         Cmd::Init { .. } | Cmd::Mcp => unreachable!(),
     }

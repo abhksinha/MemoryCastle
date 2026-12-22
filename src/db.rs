@@ -8,7 +8,7 @@ use crate::{sys, Result};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: i64 = 33;
+pub const SCHEMA_VERSION: i64 = 38;
 
 pub fn db_path() -> PathBuf {
     sys::data_dir().join("memory.db")
@@ -569,6 +569,138 @@ fn migrate_from(conn: &Connection, version: i64) -> Result<()> {
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS reads_path ON reads(project_id, path, at);
              DELETE FROM edits WHERE rowid NOT IN (SELECT min(rowid) FROM edits GROUP BY project_id, path, at, coalesce(session, ''));",
+        )?;
+    }
+    if version < 34 {
+        // v34: optional structured journal frontmatter (id, lifecycle status,
+        // scope, invariant, tests, evidence and relation metadata). Existing
+        // notes remain valid with empty defaults; no mandatory migration.
+        let cols: &[(&str, &str)] = &[
+            ("note_slug", "TEXT NOT NULL DEFAULT ''"),
+            ("status", "TEXT NOT NULL DEFAULT ''"),
+            ("scope", "TEXT NOT NULL DEFAULT ''"),
+            ("invariant", "TEXT NOT NULL DEFAULT ''"),
+            ("tests_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("evidence_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("meta_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ];
+        for (name, decl) in cols {
+            let has: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('notes') WHERE name = ?1)",
+                [name],
+                |r| r.get(0),
+            )?;
+            if !has {
+                conn.execute_batch(&format!("ALTER TABLE notes ADD COLUMN {name} {decl};"))?;
+            }
+        }
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS notes_slug ON notes(project_id, note_slug) WHERE note_slug != '';")?;
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS notes_scope ON notes(project_id, scope) WHERE scope != '';")?;
+    }
+    if version < 35 {
+        // v35: persistent rename-continuity aliases with explicit lifecycle status
+        // (`active` | `expired`). Live `code_defs` always win over aliases.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS symbol_aliases (
+                 id          INTEGER PRIMARY KEY,
+                 project_id  INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                 old_name    TEXT NOT NULL,
+                 old_owner   TEXT NOT NULL DEFAULT '',
+                 old_path    TEXT NOT NULL,
+                 new_name    TEXT NOT NULL,
+                 new_owner   TEXT NOT NULL DEFAULT '',
+                 new_path    TEXT NOT NULL,
+                 lang        TEXT NOT NULL DEFAULT '',
+                 score       REAL NOT NULL,
+                 status      TEXT NOT NULL DEFAULT 'active',
+                 recorded_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS symbol_aliases_old ON symbol_aliases(project_id, old_name, status);
+             CREATE INDEX IF NOT EXISTS symbol_aliases_new ON symbol_aliases(project_id, new_path, new_name, status);",
+        )?;
+    }
+    if version < 36 {
+        // v36: optional edge provenance (`static` | `scip` | `lsp` | `compiler`) on
+        // `code_calls` so compiler-resolved call edges can coexist with and
+        // upgrade static heuristic edges.
+        let has_src: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('code_calls') WHERE name = 'edge_source')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_src {
+            conn.execute_batch("ALTER TABLE code_calls ADD COLUMN edge_source TEXT NOT NULL DEFAULT 'static';")?;
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS code_calls_source ON code_calls(project_id, edge_source) WHERE edge_source != 'static';",
+        )?;
+    }
+    if version < 37 {
+        // v37: exact corpus term statistics for BM25F/IDF self-calibration and
+        // optional per-definition vector storage for RRF semantic fusion.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS code_term_stats (
+                 project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                 term       TEXT NOT NULL,
+                 df         INTEGER NOT NULL,
+                 PRIMARY KEY (project_id, term)
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS code_project_stats (
+                 project_id    INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+                 total_defs    INTEGER NOT NULL,
+                 avg_name_len  REAL NOT NULL,
+                 avg_path_len  REAL NOT NULL,
+                 avg_body_len  REAL NOT NULL,
+                 built_at      INTEGER NOT NULL
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS code_vectors (
+                 def_id      INTEGER NOT NULL REFERENCES code_defs(id) ON DELETE CASCADE,
+                 space_id    INTEGER NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+                 project_id  INTEGER NOT NULL,
+                 vec         BLOB NOT NULL,
+                 PRIMARY KEY (space_id, def_id)
+             );
+             CREATE INDEX IF NOT EXISTS code_vectors_scope ON code_vectors(space_id, project_id);",
+        )?;
+    }
+    if version < 38 {
+        // v38: content-addressed vector cache (move/copy/reformat reuse) and
+        // mean-centered 1-bit binary quantization codes + per-project centroids.
+        let mut has_hash = false;
+        let mut has_bq = false;
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(code_vectors)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for r in rows {
+                match r?.as_str() {
+                    "content_hash" => has_hash = true,
+                    "bq" => has_bq = true,
+                    _ => {}
+                }
+            }
+        }
+        if !has_hash {
+            conn.execute_batch("ALTER TABLE code_vectors ADD COLUMN content_hash BLOB;")?;
+        }
+        if !has_bq {
+            conn.execute_batch("ALTER TABLE code_vectors ADD COLUMN bq BLOB;")?;
+        }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS code_vector_cache (
+                 space_id      INTEGER NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+                 content_hash  BLOB NOT NULL,
+                 vec           BLOB NOT NULL,
+                 PRIMARY KEY (space_id, content_hash)
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS code_vector_centroids (
+                 space_id    INTEGER NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+                 project_id  INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                 dims        INTEGER NOT NULL,
+                 count       INTEGER NOT NULL,
+                 centroid    BLOB NOT NULL,
+                 PRIMARY KEY (space_id, project_id)
+             ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS code_vectors_hash ON code_vectors(space_id, content_hash) WHERE content_hash IS NOT NULL;",
         )?;
     }
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;

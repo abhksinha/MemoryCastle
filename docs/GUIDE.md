@@ -154,10 +154,10 @@ rule | why
 title: the decision in at most 12 words | embedded with every chunk; `links` lists it
 first Decision sentence under 200 characters: the choice and its reason | search prints this sentence, cut at 220 (55 of 172 notes were cut)
 one decision per note, Decision under 120 words | a note of many bullets is found for each and shows one
-Rejected: `- <approach>: <reason>`, one per bullet | prints as `rejected: <approach>: <reason>`, read alone
-Measured: `- <what>: <before> to <after> <unit>, on <what>` | a number with no unit or set is not reusable
-Open: the next action, first | `memcastle open` lists it after a compaction
-`## Context` only when the why is not obvious, two sentences | background is printed only when nothing else matched
+`## Context` (optional) | observed symptom + at most two alternate phrasings actually seen in the task or issue; omit unknowns | lets future agents find the note by symptom or terminology without speculative synonyms
+Rejected: `- <approach>: <reason>`, one per bullet | state the failure condition so a rejected choice is never mistaken for current | prints as `rejected: <approach>: <reason>`, read alone
+Measured: `- <what>: <before> to <after> <unit>, on <what>` | include evidence and applicability limits | a number with no unit or set is not reusable
+Open: the next action, first | record unresolved applicability limits or follow-ups | `memcastle open` lists it after a compaction
 files and functions in backticks | they become links, so `links <name>` finds the note
 continue a note: edit it and `save` again; reverse it: a new note with `Supersedes:` | the old one stays searchable, labelled with what replaced it
 never store code, file layout, git history, tool output, secrets | the repo already holds them; a secret in a note is a leak

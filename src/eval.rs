@@ -29,6 +29,18 @@ pub struct GoldSet {
 }
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize, Clone)]
+pub struct ProjectMetrics {
+    pub project: String,
+    pub questions: usize,
+    pub answerable: usize,
+    pub mrr: f64,
+    pub recall_at_3: f64,
+    pub recall_at_10: f64,
+    pub absent: usize,
+    pub absent_answered: usize,
+}
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize, Clone)]
 pub struct Report {
     pub label: String,
     pub questions: usize,
@@ -75,6 +87,18 @@ pub struct Report {
     pub policy_ece: f64,
     #[serde(default)]
     pub policy_notes: usize,
+    /// Pre-rerank candidate pool diagnostics (answerable questions only).
+    #[serde(default)]
+    pub candidate_recall_at_50: f64,
+    #[serde(default)]
+    pub candidate_misses: usize,
+    #[serde(default)]
+    pub ranking_misses: usize,
+    /// Per-project breakdown and equal-weight average MRR across projects.
+    #[serde(default)]
+    pub by_project: Vec<ProjectMetrics>,
+    #[serde(default)]
+    pub equal_weight_mrr: f64,
 }
 
 pub fn load_gold(path: &std::path::Path) -> Result<GoldSet> {
@@ -94,6 +118,11 @@ pub fn run(conn: &Connection, gold: &GoldSet, memory: &mut dyn Memory, mode: Mod
     let mut skipped = 0;
     let mut noise: Vec<usize> = Vec::new();
     let mut calib: Vec<(f32, bool)> = Vec::new();
+    let mut cand_hits_50: usize = 0;
+    let mut cand_misses: usize = 0;
+    let mut rank_misses: usize = 0;
+    let mut answerable_n: usize = 0;
+    let mut proj_acc: std::collections::BTreeMap<String, (Vec<Option<usize>>, usize, usize, usize)> = std::collections::BTreeMap::new();
     // Per question, the right note's best cosine and the best cosine of any
     // other note returned: evidence for what confidence can and cannot mean.
     let mut right: Vec<f32> = Vec::new();
@@ -107,11 +136,18 @@ pub fn run(conn: &Connection, gold: &GoldSet, memory: &mut dyn Memory, mode: Mod
         let scope: Scope = project::resolve_scope(conn, Some(&p), &flags)?;
         let t0 = Instant::now();
         let opts = SearchOptions { working: q.working.iter().map(|f| (f.clone(), 1.0)).collect(), ..opts.clone() };
-        let mut hits = memory.search(&scope, &q.question, &opts)?;
+        let (mut hits, ex) = memory.search_with_explain(&scope, &q.question, &opts)?;
+        let mut cand_set: Vec<String> = ex.candidate_paths;
         if !q.also.is_empty() {
             let mut lists = vec![hits];
             for a in q.also.iter().take(crate::limits::SEARCH_ALSO_MAX) {
-                lists.push(memory.search(&scope, a, &opts)?);
+                let (ahits, aex) = memory.search_with_explain(&scope, a, &opts)?;
+                lists.push(ahits);
+                for cp in aex.candidate_paths {
+                    if !cand_set.contains(&cp) {
+                        cand_set.push(cp);
+                    }
+                }
             }
             hits = crate::search::merge_queries(lists, opts.k);
         }
@@ -128,13 +164,24 @@ pub fn run(conn: &Connection, gold: &GoldSet, memory: &mut dyn Memory, mode: Mod
         let mut rank = None;
         if q.answer.is_empty() {
             absent += 1;
-            absent_answered += usize::from(!hits.is_empty());
-            ranks.push(if hits.is_empty() { Some(1) } else { None });
-            per.push((format!("[{}] {}", q.project, q.question), *ranks.last().unwrap()));
+            let answered = usize::from(!hits.is_empty());
+            absent_answered += answered;
+            let rr = if hits.is_empty() { Some(1) } else { None };
+            ranks.push(rr);
+            let pa = proj_acc.entry(q.project.clone()).or_default();
+            pa.0.push(rr);
+            pa.2 += 1;
+            pa.3 += answered;
+            per.push((format!("[{}] {}", q.project, q.question), rr));
             if !hits.is_empty() {
                 misses.push((q.question.clone(), String::new(), hits.iter().take(3).map(|h| format!("{} {:.2}", h.path, h.trace.confidence)).collect()));
             }
             continue;
+        }
+        answerable_n += 1;
+        let cand_pos = cand_set.iter().position(|cp| cp == &q.answer);
+        if cand_pos.is_some_and(|idx| idx < 50) {
+            cand_hits_50 += 1;
         }
         let mut noted: Vec<i64> = Vec::new();
         for h in &hits {
@@ -160,8 +207,16 @@ pub fn run(conn: &Connection, gold: &GoldSet, memory: &mut dyn Memory, mode: Mod
             }
         }
         if rank.is_none_or(|r| r > 3) {
+            if cand_pos.is_none() {
+                cand_misses += 1;
+            } else {
+                rank_misses += 1;
+            }
             misses.push((q.question.clone(), q.answer.clone(), hits.iter().take(3).map(|h| format!("{} {:.2}", h.path, h.trace.confidence)).collect()));
         }
+        let pa = proj_acc.entry(q.project.clone()).or_default();
+        pa.0.push(rank);
+        pa.1 += 1;
         ranks.push(rank);
         per.push((format!("[{}] {}", q.project, q.question), rank));
     }
@@ -174,6 +229,27 @@ pub fn run(conn: &Connection, gold: &GoldSet, memory: &mut dyn Memory, mode: Mod
         }
         let i = ((sorted.len() as f64 - 1.0) * p).round() as usize;
         sorted[i]
+    };
+    let by_project: Vec<ProjectMetrics> = proj_acc
+        .into_iter()
+        .map(|(project, (pranks, answerable, pabs, pabs_ans))| {
+            let pn = pranks.len().max(1) as f64;
+            ProjectMetrics {
+                project,
+                questions: pranks.len(),
+                answerable,
+                mrr: pranks.iter().map(|r| r.map(|r| 1.0 / r as f64).unwrap_or(0.0)).sum::<f64>() / pn,
+                recall_at_3: pranks.iter().filter(|r| r.is_some_and(|r| r <= 3)).count() as f64 / pn,
+                recall_at_10: pranks.iter().filter(|r| r.is_some_and(|r| r <= 10)).count() as f64 / pn,
+                absent: pabs,
+                absent_answered: pabs_ans,
+            }
+        })
+        .collect();
+    let equal_weight_mrr = if by_project.is_empty() {
+        0.0
+    } else {
+        by_project.iter().map(|m| m.mrr).sum::<f64>() / by_project.len() as f64
     };
     Ok(Report {
         cosine_samples: (right.len(), wrong.len()),
@@ -196,6 +272,11 @@ pub fn run(conn: &Connection, gold: &GoldSet, memory: &mut dyn Memory, mode: Mod
         noise_at_5: noise.iter().sum::<usize>() as f64 / noise.len().max(1) as f64,
         policy_ece: ece(&calib),
         policy_notes: calib.len(),
+        candidate_recall_at_50: if answerable_n > 0 { cand_hits_50 as f64 / answerable_n as f64 } else { 0.0 },
+        candidate_misses: cand_misses,
+        ranking_misses: rank_misses,
+        by_project,
+        equal_weight_mrr,
     })
 }
 

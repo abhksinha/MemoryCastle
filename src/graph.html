@@ -26,10 +26,13 @@
 <div id="top">
   <b>memorycastle graph</b>
   <input id="q" placeholder="filter: file, note, symbol…">
+  <label><input type="checkbox" id="commview" checked> communities</label>
+  <label><input type="checkbox" id="showcalls" checked> calls</label>
   <label><input type="checkbox" id="showsym"> symbols</label>
   <label><input type="checkbox" id="showsup" checked> superseded</label>
   <label id="codelayer" style="display:none"><input type="checkbox" id="showcode" checked> code files</label>
   <label id="mentionlayer" style="display:none"><input type="checkbox" id="showmentions"> mentions</label>
+  <button id="collapseall" style="display:none;background:var(--bg);color:var(--dim);border:1px solid var(--line);border-radius:4px;padding:2px 6px;cursor:pointer;">collapse</button>
   <span id="stats" style="color:var(--dim)"></span>
 </div>
 <canvas id="c"></canvas>
@@ -41,7 +44,22 @@ const cv = document.getElementById('c'), ctx = cv.getContext('2d');
 const side = document.getElementById('side'), q = document.getElementById('q');
 const showsym = document.getElementById('showsym'), showsup = document.getElementById('showsup');
 const showcode = document.getElementById('showcode'), showmentions = document.getElementById('showmentions');
+const commview = document.getElementById('commview'), showcalls = document.getElementById('showcalls'), collapseall = document.getElementById('collapseall');
+const expandedComms = new Set();
 if (G.has_code) { document.getElementById('codelayer').style.display=''; document.getElementById('mentionlayer').style.display=''; }
+// Precompute community membership for collapsed overview mode.
+const commMembers = new Map();
+for (let i=0;i<G.nodes.length;i++){
+  const cid = G.nodes[i].community ?? 0;
+  if (!commMembers.has(cid)) commMembers.set(cid, []);
+  commMembers.get(cid).push(i);
+}
+const commHub = new Map();
+for (const [cid, members] of commMembers.entries()){
+  let hub = members[0];
+  for (const m of members) if ((G.nodes[m].degree||0) > (G.nodes[hub].degree||0)) hub = m;
+  commHub.set(cid, hub);
+}
 // Nodes a note touches, so the code layer can be hidden without losing them.
 const noteTouched = new Uint8Array(G.nodes.length);
 for (const e of G.edges) if (G.nodes[e.src].kind==='note') noteTouched[e.dst]=1;
@@ -57,67 +75,215 @@ for (const e of E) { adj[e.src].push(e.dst); adj[e.dst].push(e.src); }
 const n = N.length, X = new Float32Array(n), Y = new Float32Array(n), VX = new Float32Array(n), VY = new Float32Array(n);
 for (let i=0;i<n;i++){ const a = (i*2.399963)%(2*Math.PI), r = 120+ (i%7)*40; X[i]=W/2+Math.cos(a)*r; Y[i]=H/2+Math.sin(a)*r; }
 let visible = new Uint8Array(n), filter = '';
+let visList = [], activeEdges = [], rafId = 0, stillFrames = 0;
+function buildActiveEdges(useComm){
+  const edges = [];
+  if (!useComm) {
+    for (const e of E) {
+      if (!visible[e.src] || !visible[e.dst]) continue;
+      if (e.kind==='mentions' && !showmentions.checked) continue;
+      if (e.kind==='calls' && !showcalls.checked) continue;
+      edges.push(e);
+    }
+    return edges;
+  }
+  // Exact disjoint partition: for every directed typed quotient bucket
+  // (src_comm, dst_comm, kind), emit each visible edge once, then emit ONLY
+  // the unrepresented residual (total - emitted). Guarantees exact count,
+  // weight, and directed-pair conservation for ALL expansion states:
+  // collapsed, single community expanded, both endpoints, and all expanded.
+  const bucketTotals = new Map();
+  if (G.quotient && Array.isArray(G.quotient.buckets)) {
+    for (const b of G.quotient.buckets) {
+      if (b.internal) continue;
+      if (b.kind==='mentions' && !showmentions.checked) continue;
+      if (b.kind==='calls' && !showcalls.checked) continue;
+      const key = `${b.src_comm}:${b.dst_comm}:${b.kind}`;
+      const prev = bucketTotals.get(key);
+      if (prev) { prev.count += b.count; prev.weight += b.weight; }
+      else bucketTotals.set(key, {sc:b.src_comm, dc:b.dst_comm, kind:b.kind, count:b.count, weight:b.weight, usedCount:0, usedWeight:0});
+    }
+  }
+  const childAgg = new Map();
+  const pushChild = (a, d, kind, sc, dc, w) => {
+    if (a===undefined || d===undefined || a===d) return false;
+    const key = `${sc}:${dc}:${kind}`;
+    const bt = bucketTotals.get(key);
+    // Track visible contribution against the parent bucket (never double-count).
+    if (bt && bt.usedCount >= bt.count) return false;
+    const ck = `${a}:${d}:${kind}`;
+    const prev = childAgg.get(ck);
+    if (prev) { prev.count += 1; prev.weight += w; }
+    else childAgg.set(ck, {src:a, dst:d, kind, count:1, weight:w, quotient:false});
+    if (bt) { bt.usedCount += 1; bt.usedWeight += w; }
+    return true;
+  };
+  for (const e of E) {
+    if (e.kind==='mentions' && !showmentions.checked) continue;
+    if (e.kind==='calls' && !showcalls.checked) continue;
+    const ew = (typeof e.weight === 'number' && Number.isFinite(e.weight)) ? e.weight : 1;
+    const sc = N[e.src].community??0, dc = N[e.dst].community??0;
+    if (sc === dc) {
+      if (visible[e.src] && visible[e.dst]) edges.push(e);
+      continue;
+    }
+    const sx = expandedComms.has(sc), dx = expandedComms.has(dc);
+    const sv = visible[e.src], dv = visible[e.dst];
+    if (sx && dx && sv && dv) {
+      const key = `${sc}:${dc}:${e.kind}`;
+      const bt = bucketTotals.get(key);
+      if (!bt || bt.usedCount < bt.count) {
+        edges.push({src:e.src, dst:e.dst, kind:e.kind, count:1, weight:ew, quotient:false});
+        if (bt) { bt.usedCount += 1; bt.usedWeight += ew; }
+      }
+    } else if (sx && !dx && sv) {
+      pushChild(e.src, commHub.get(dc), e.kind, sc, dc, ew);
+    } else if (!sx && dx && dv) {
+      pushChild(commHub.get(sc), e.dst, e.kind, sc, dc, ew);
+    }
+  }
+  for (const e of childAgg.values()) edges.push(e);
+  // Emit strictly the unrepresented remainder of every quotient bucket.
+  for (const bt of bucketTotals.values()) {
+    const remCount = bt.count - bt.usedCount;
+    if (remCount > 0) {
+      const a = commHub.get(bt.sc), d = commHub.get(bt.dc);
+      if (a !== undefined && d !== undefined && a !== d) {
+        const rawRemW = bt.weight - bt.usedWeight;
+        edges.push({
+          src: a,
+          dst: d,
+          kind: bt.kind,
+          count: remCount,
+          weight: (Math.abs(rawRemW) < 1e-12) ? 0 : rawRemW,
+          quotient: true,
+          residual: (bt.usedCount > 0),
+        });
+      }
+    }
+  }
+  return edges;
+}
+function fitViewport(){
+  if (!visList.length) return;
+  let minX=Infinity, maxX=-Infinity, minY=Infinity, maxY=-Infinity;
+  for (const i of visList) {
+    if (X[i] < minX) minX = X[i]; if (X[i] > maxX) maxX = X[i];
+    if (Y[i] < minY) minY = Y[i]; if (Y[i] > maxY) maxY = Y[i];
+  }
+  const bw = Math.max(100, maxX - minX + 120), bh = Math.max(100, maxY - minY + 120);
+  zoom = Math.min(1.5, Math.min((W - 80) / bw, (H - 100) / bh));
+  panX = W/2 - ((minX + maxX)/2) * zoom;
+  panY = H/2 - ((minY + maxY)/2) * zoom + 20;
+}
+function wake(){
+  heat = Math.max(heat, 0.5); stillFrames = 0;
+  if (!rafId) rafId = requestAnimationFrame(loop);
+}
 function recomputeVisible(){
   const f = filter.toLowerCase();
+  const useComm = commview.checked && !f;
+  collapseall.style.display = (useComm && expandedComms.size > 0) ? '' : 'none';
+  visList = [];
   for (let i=0;i<n;i++){
     const nd = N[i];
     let v = true;
-    if (nd.kind==='symbol' && !showsym.checked && !(nd.code && showcode.checked && showmentions.checked)) v = false;
-    if (nd.superseded && !showsup.checked) v = false;
-    if (nd.code && !noteTouched[i] && !showcode.checked) v = false;
-    if (nd.kind==='symbol' && nd.code && !noteTouched[i] && !showsym.checked) v = false;
-    if (v && f) v = nd.label.toLowerCase().includes(f) || nd.key.toLowerCase().includes(f) || adj[i].some(j => N[j].label.toLowerCase().includes(f) || N[j].key.toLowerCase().includes(f));
+    if (useComm && !expandedComms.has(nd.community ?? 0)) {
+      v = (commHub.get(nd.community ?? 0) === i);
+    } else {
+      if (nd.kind==='symbol' && !showsym.checked && !(nd.code && showcode.checked && showmentions.checked)) v = false;
+      if (nd.superseded && !showsup.checked) v = false;
+      if (nd.code && !noteTouched[i] && !showcode.checked) v = false;
+      if (nd.kind==='symbol' && nd.code && !noteTouched[i] && !showsym.checked) v = false;
+      if (v && f) v = nd.label.toLowerCase().includes(f) || nd.key.toLowerCase().includes(f) || adj[i].some(j => N[j].label.toLowerCase().includes(f) || N[j].key.toLowerCase().includes(f));
+    }
     visible[i] = v?1:0;
+    if (v) visList.push(i);
   }
-  const vis = visible.reduce((a,b)=>a+b,0);
+  activeEdges = buildActiveEdges(useComm);
   const missing = N.filter(x => x.kind==='file' && !x.exists).length;
-  document.getElementById('stats').textContent = `${vis} of ${n} nodes · ${E.length} edges · ${G.communities} communities${missing ? ` · ${missing} files missing from checkout` : ''}`;
-  heat = 1;
+  const qPairs = (G.quotient && typeof G.quotient.distinct_unordered_pairs === 'number') ? ` · ${G.quotient.distinct_unordered_pairs} quotient pairs` : '';
+  const modeLabel = useComm ? ` · overview (${expandedComms.size} expanded${qPairs})` : '';
+  const totalCalls = (typeof G.total_calls === 'number') ? G.total_calls : E.filter(e => e.kind==='calls').length;
+  const embeddedCalls = E.filter(e => e.kind==='calls').length;
+  const callsNote = (totalCalls > embeddedCalls) ? ` · ${embeddedCalls}/${totalCalls} calls embedded` : '';
+  document.getElementById('stats').textContent = `${visList.length} of ${n} nodes · ${activeEdges.length} active edges · ${G.communities} communities${modeLabel}${callsNote}${missing ? ` · ${missing} files missing from checkout` : ''}`;
+  fitViewport();
+  wake();
 }
 let heat = 1, dragging = -1, panX = 0, panY = 0, zoom = 1, panning = false, lastMX = 0, lastMY = 0;
 function step(){
-  if (heat < 0.01) return;
-  const k = 60, rep = 2200;
-  // Repulsion: all pairs for small graphs, sampled for large ones.
-  const sample = n > 1200 ? 48 : n;
-  for (let i=0;i<n;i++){
-    if(!visible[i]) continue;
-    let fx=0, fy=0;
-    for (let s=0;s<sample;s++){
-      const j = n > 1200 ? (Math.random()*n)|0 : s;
-      if (j===i || !visible[j]) continue;
-      let dx = X[i]-X[j], dy = Y[i]-Y[j]; let d2 = dx*dx+dy*dy+0.01;
-      if (d2 > 160000) continue;
-      const f = rep/d2; fx += dx*f; fy += dy*f;
+  if (heat < 0.01) return false;
+  const k = 70, rep = 2400, vn = visList.length;
+  // Exact symmetric repulsion over visible vertices only (no wasted hidden draws).
+  for (let a=0;a<vn;a++){
+    const i = visList[a];
+    VX[i] *= 0.5; VY[i] *= 0.5;
+  }
+  if (vn <= 400) {
+    for (let a=0;a<vn;a++){
+      const i = visList[a];
+      for (let b=a+1;b<vn;b++){
+        const j = visList[b];
+        const dx = X[i]-X[j], dy = Y[i]-Y[j];
+        const d2 = dx*dx+dy*dy+0.01;
+        if (d2 > 200000) continue;
+        const f = rep/d2;
+        const fx = dx*f, fy = dy*f;
+        VX[i] += fx; VY[i] += fy; VX[j] -= fx; VY[j] -= fy;
+      }
     }
-    VX[i] = (VX[i]+fx)*0.5; VY[i] = (VY[i]+fy)*0.5;
+  } else {
+    const sample = 32;
+    for (let a=0;a<vn;a++){
+      const i = visList[a];
+      for (let s=0;s<sample;s++){
+        const j = visList[(Math.random()*vn)|0];
+        if (j===i) continue;
+        const dx = X[i]-X[j], dy = Y[i]-Y[j];
+        const d2 = dx*dx+dy*dy+0.01;
+        if (d2 > 200000) continue;
+        const f = rep/d2;
+        VX[i] += dx*f; VY[i] += dy*f;
+      }
+    }
   }
-  for (const e of E){
-    const a=e.src, b=e.dst; if(!visible[a]||!visible[b]) continue;
-    if (e.kind==='mentions' && !showmentions.checked) continue;
-    let dx = X[b]-X[a], dy = Y[b]-Y[a]; const d = Math.sqrt(dx*dx+dy*dy)+0.01;
-    const f = (d-k)*(e.kind==='mentions' ? 0.004 : e.kind==='imports' ? 0.01 : 0.02); dx*=f/d; dy*=f/d;
-    VX[a]+=dx; VY[a]+=dy; VX[b]-=dx; VY[b]-=dy;
+  for (const e of activeEdges){
+    const a=e.src, b=e.dst;
+    const dx = X[b]-X[a], dy = Y[b]-Y[a];
+    const d = Math.sqrt(dx*dx+dy*dy)+0.01;
+    const spring = e.quotient ? 0.018 : e.kind==='mentions' ? 0.004 : e.kind==='imports' ? 0.01 : 0.02;
+    const f = (d-k)*spring;
+    const fx = dx*f/d, fy = dy*f/d;
+    VX[a]+=fx; VY[a]+=fy; VX[b]-=fx; VY[b]-=fy;
   }
-  for (let i=0;i<n;i++){
-    if(!visible[i] || i===dragging) continue;
+  let maxDisp = 0;
+  for (let a=0;a<vn;a++){
+    const i = visList[a];
+    if (i===dragging) continue;
     VX[i] += (W/2 - X[i])*0.002; VY[i] += (H/2 - Y[i])*0.002;
-    X[i] += VX[i]*heat; Y[i] += VY[i]*heat;
+    const dx = VX[i]*heat, dy = VY[i]*heat;
+    X[i] += dx; Y[i] += dy;
+    const dm = Math.abs(dx)+Math.abs(dy);
+    if (dm > maxDisp) maxDisp = dm;
   }
   heat *= 0.985;
+  if (maxDisp < 0.08) stillFrames++; else stillFrames = 0;
+  return stillFrames < 8;
 }
 function draw(){
   ctx.clearRect(0,0,W,H);
   ctx.save(); ctx.translate(panX,panY); ctx.scale(zoom,zoom);
-  ctx.lineWidth = 1/zoom;
-  for (const e of E){
-    if(!visible[e.src]||!visible[e.dst]) continue;
-    if (e.kind==='mentions' && !showmentions.checked) continue;
-    ctx.strokeStyle = e.kind==='note' ? 'rgba(215,164,73,0.7)' : e.kind==='symbol' ? 'rgba(140,140,160,0.25)' : e.kind==='in' ? 'rgba(98,196,141,0.35)' : e.kind==='imports' ? 'rgba(120,130,150,0.22)' : e.kind==='mentions' ? 'rgba(120,130,150,0.10)' : e.kind==='asked' ? 'rgba(198,120,221,0.5)' : 'rgba(120,140,180,0.45)';
+  for (const e of activeEdges){
+    ctx.lineWidth = e.quotient ? Math.min(4, 1 + Math.log1p(e.count || 1)*0.6) / zoom : 1/zoom;
+    ctx.setLineDash(e.residual ? [4/zoom, 3/zoom] : []);
+    ctx.strokeStyle = e.quotient ? 'rgba(91,156,246,0.55)' : e.kind==='calls' ? 'rgba(91,156,246,0.75)' : e.kind==='note' ? 'rgba(215,164,73,0.7)' : e.kind==='symbol' ? 'rgba(140,140,160,0.25)' : e.kind==='in' ? 'rgba(98,196,141,0.35)' : e.kind==='imports' ? 'rgba(120,130,150,0.22)' : e.kind==='mentions' ? 'rgba(120,130,150,0.10)' : e.kind==='asked' ? 'rgba(198,120,221,0.5)' : 'rgba(120,140,180,0.45)';
     ctx.beginPath(); ctx.moveTo(X[e.src],Y[e.src]); ctx.lineTo(X[e.dst],Y[e.dst]); ctx.stroke();
   }
-  for (let i=0;i<n;i++){
-    if(!visible[i]) continue;
+  ctx.setLineDash([]);
+  const placedLabels = [];
+  for (let a=0;a<visList.length;a++){
+    const i = visList[a];
     const nd = N[i]; const r = nd.kind==='note' ? 5 + Math.min(6, nd.degree*0.4) : nd.kind==='file' ? 4 + Math.min(5, nd.degree*0.5) : 2.5;
     ctx.fillStyle = !nd.exists ? '#e06c75' : nd.kind==='note' ? PALETTE[nd.community % PALETTE.length] : nd.kind==='file' ? '#aab4c4' : nd.kind==='question' ? '#c678dd' : '#5c6270';
     if (nd.superseded) ctx.globalAlpha = 0.45;
@@ -125,13 +291,26 @@ function draw(){
     if (nd.kind==='file') ctx.rect(X[i]-r, Y[i]-r, 2*r, 2*r); else ctx.arc(X[i],Y[i],r,0,2*Math.PI);
     ctx.fill(); ctx.globalAlpha = 1;
     if (zoom > 0.8 && (nd.kind!=='symbol' || zoom > 1.6)) {
-      ctx.fillStyle = nd.kind==='note' ? '#e8eaf0' : '#9aa3b2'; ctx.font = `${11/zoom}px sans-serif`;
-      ctx.fillText(nd.label.length > 42 ? nd.label.slice(0,40)+'…' : nd.label, X[i]+r+3, Y[i]+4/zoom);
+      const txt = nd.label.length > 42 ? nd.label.slice(0,40)+'…' : nd.label;
+      ctx.font = `${11/zoom}px sans-serif`;
+      const lx = X[i]+r+3, ly = Y[i]+4/zoom;
+      const lw = ctx.measureText(txt).width, lh = 13/zoom;
+      const collides = placedLabels.some(b => lx < b[2] && lx+lw > b[0] && ly-lh < b[3] && ly > b[1]);
+      if (!collides) {
+        placedLabels.push([lx, ly-lh, lx+lw, ly]);
+        ctx.fillStyle = nd.kind==='note' ? '#e8eaf0' : '#9aa3b2';
+        ctx.fillText(txt, lx, ly);
+      }
     }
   }
   ctx.restore();
 }
-function loop(){ step(); draw(); requestAnimationFrame(loop); }
+function loop(){
+  rafId = 0;
+  const keepGoing = step();
+  draw();
+  if (keepGoing) rafId = requestAnimationFrame(loop);
+}
 function pick(mx,my){
   const x = (mx-panX)/zoom, y = (my-panY)/zoom; let best=-1, bd=100;
   for (let i=0;i<n;i++){ if(!visible[i]) continue; const dx=X[i]-x, dy=Y[i]-y, d=dx*dx+dy*dy; if(d<bd){bd=d;best=i;} }
@@ -154,7 +333,10 @@ function show(i){
     if (nd.summary) h += `<p>${esc(nd.summary)}</p>`;
     h += `<div>${SECTIONS.map(([b,name]) => `<span class="chip ${(nd.sections & b) ? 'on' : ''}">${name}</span>`).join('')}</div>`;
   }
-  if (G.community_names && G.community_names.length) h += `<div class="k">area: ${esc(G.community_names[nd.community] || '')}</div>`;
+  if (G.community_names && G.community_names.length) h += `<div class="k">area: ${esc(G.community_names[nd.community] || '')} (${(commMembers.get(nd.community ?? 0)||[]).length} nodes)</div>`;
+  if (commview.checked && !expandedComms.has(nd.community ?? 0)) {
+    h += `<p><button id="expandcomm" style="background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:4px;padding:4px 8px;cursor:pointer;">expand community</button></p>`;
+  }
   const sec = (title, items) => items.length ? `<div class="k" style="margin-top:8px">${title}</div><ul>${items.map(j=>`<li data-i="${j}" class="${N[j].superseded?'sup':''} ${N[j].exists?'':'miss'}" title="${esc(N[j].summary || N[j].loc || '')}">${esc(N[j].label)}</li>`).join('')}</ul>` : '';
   if (nd.kind==='note') {
     h += sec('files', by('file')) + sec('related notes', by('note')) + sec('symbols', by('symbol'));
@@ -167,19 +349,22 @@ function show(i){
     h += (nd.summary ? `<div class="k">${esc(nd.summary)}</div>` : '') + sec('defined in', adj[i].filter(j => N[j].kind==='file' && E.some(e => e.kind==='in' && e.src===i && e.dst===j))) + sec('notes', by('note')) + sec('used in', users.slice(0,40));
   }
   side.innerHTML = h;
+  const ex = side.querySelector('#expandcomm');
+  if (ex) ex.onclick = () => { expandedComms.add(nd.community ?? 0); recomputeVisible(); show(i); };
   side.querySelectorAll('li').forEach(li => li.onclick = () => { const j = +li.dataset.i; visible[j]=1; show(j); });
 }
 function esc(s){ return String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
 cv.addEventListener('mousedown', e => { const i = pick(e.clientX,e.clientY); if (i>=0){ dragging=i; } else { panning=true; } lastMX=e.clientX; lastMY=e.clientY; });
 addEventListener('mousemove', e => {
-  if (dragging>=0){ X[dragging]=(e.clientX-panX)/zoom; Y[dragging]=(e.clientY-panY)/zoom; heat=Math.max(heat,0.3); }
-  else if (panning){ panX += e.clientX-lastMX; panY += e.clientY-lastMY; }
+  if (dragging>=0){ X[dragging]=(e.clientX-panX)/zoom; Y[dragging]=(e.clientY-panY)/zoom; wake(); }
+  else if (panning){ panX += e.clientX-lastMX; panY += e.clientY-lastMY; draw(); }
   lastMX=e.clientX; lastMY=e.clientY;
 });
 addEventListener('mouseup', e => { if (dragging>=0 && Math.abs(e.clientX-lastMX)<3) show(dragging); dragging=-1; panning=false; });
 cv.addEventListener('click', e => { const i = pick(e.clientX,e.clientY); if (i>=0) show(i); else side.style.display='none'; });
-cv.addEventListener('wheel', e => { e.preventDefault(); const f = Math.exp(-e.deltaY*0.001); const mx=e.clientX, my=e.clientY; panX = mx - (mx-panX)*f; panY = my - (my-panY)*f; zoom*=f; }, {passive:false});
+cv.addEventListener('wheel', e => { e.preventDefault(); const f = Math.exp(-e.deltaY*0.001); const mx=e.clientX, my=e.clientY; panX = mx - (mx-panX)*f; panY = my - (my-panY)*f; zoom*=f; draw(); }, {passive:false});
 q.addEventListener('input', () => { filter = q.value.trim(); recomputeVisible(); });
-showsym.onchange = showsup.onchange = showcode.onchange = showmentions.onchange = recomputeVisible;
-recomputeVisible(); loop();
+collapseall.onclick = () => { expandedComms.clear(); recomputeVisible(); };
+commview.onchange = showcalls.onchange = showsym.onchange = showsup.onchange = showcode.onchange = showmentions.onchange = recomputeVisible;
+recomputeVisible();
 </script>

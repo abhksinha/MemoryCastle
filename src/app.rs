@@ -10,6 +10,16 @@ use crate::{db, err, Result};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 
+/// Result of validating and saving a batch of note files.
+#[derive(Debug, Clone)]
+pub struct SaveBatchReport {
+    pub added: usize,
+    pub updated: usize,
+    pub unchanged: usize,
+    pub embedded: usize,
+    pub blocked: Vec<crate::validate::ValidationIssue>,
+}
+
 pub struct Context {
     pub conn: Connection,
     pub db_path: PathBuf,
@@ -139,7 +149,7 @@ impl Context {
         // One model for every wording: a lazily opened local model is dropped
         // after its search, and ONNX Runtime allows one environment per
         // process, so the second wording failed when no `serve` was running.
-        if !also.is_empty() && opts.mode != Mode::Keyword && cfg!(feature = "ort") && self.embedder.is_none() {
+        if !also.is_empty() && opts.mode != Mode::Keyword && embed::has_runtime() && self.embedder.is_none() {
             self.embedder = Some(match RemoteEmbedder::connect(embed::default_space_def().dims) {
                 Some(remote) => Box::new(remote),
                 None => embed::open_default(self.quiet)?,
@@ -155,7 +165,9 @@ impl Context {
         }
         let mut ex = ex;
         ex.best_confidence = lists.iter().flatten().map(|h| h.trace.confidence).fold(0.0, f32::max);
-        Ok((search::merge_queries(lists, opts.k), ex))
+        let smooth = opts.mode != Mode::Keyword
+            && embed::active_space(&self.conn)?.is_some_and(|s| embed::static_emb::is_static_space(&s.def));
+        Ok((search::merge_queries_with(lists, opts.k, smooth), ex))
     }
 
     /// The files this session is working on: its edits and reads in the
@@ -187,7 +199,7 @@ impl Context {
 
     fn search_ranked(&mut self, query: &str, flags: &ScopeFlags, opts: &SearchOptions) -> Result<(Vec<Hit>, Explain)> {
         let scope = self.scope(flags)?;
-        if opts.mode == Mode::Keyword || !cfg!(feature = "ort") {
+        if opts.mode == Mode::Keyword || !embed::has_runtime() {
             return search::search(&self.conn, &scope, query, opts, ModelSource::None);
         }
         // A model already open in this process, or a running `serve`, is warm:
@@ -210,6 +222,17 @@ impl Context {
     /// Saves files from disk into the current project, then embeds new chunks
     /// unless `keyword_only`. Returns (added, updated, unchanged, embedded).
     pub fn save_files(&mut self, files: &[PathBuf], force: bool, keyword_only: bool, source: &str) -> Result<(usize, usize, usize, usize)> {
+        let rep = self.save_files_validated(files, force, keyword_only, source)?;
+        if !rep.blocked.is_empty() {
+            return Err(err!("{}", crate::validate::format_blocking(&rep.blocked)));
+        }
+        Ok((rep.added, rep.updated, rep.unchanged, rep.embedded))
+    }
+
+    /// Saves valid files from disk while blocking invalid dated decision notes
+    /// without touching their previously indexed version. Always returns the
+    /// full batch report so callers can handle partial failure cleanly.
+    pub fn save_files_validated(&mut self, files: &[PathBuf], force: bool, keyword_only: bool, source: &str) -> Result<SaveBatchReport> {
         let project = self.require_project()?.clone();
         let root = self
             .repo
@@ -218,23 +241,60 @@ impl Context {
             .ok_or_else(|| err!("saving files needs a git checkout of project '{}'", project.name))?;
         let (mut added, mut updated, mut unchanged) = (0, 0, 0);
         let mut changed_rel: Vec<String> = Vec::new();
+        let mut blocked: Vec<crate::validate::ValidationIssue> = Vec::new();
         let user = store::git_user(&root);
         let agent = store::current_agent(&self.conn, project.id)?;
         for f in files {
             let rel = store::relative_note_path(&root, f)?;
             let mut content = std::fs::read_to_string(f).map_err(|e| err!("{}: {e}", f.display()))?;
-            // An unfilled draft is not a note: `install` and `sync` saved the
-            // stop hook's skeleton as one, and it then answered searches.
-            if crate::draft::is_unfilled(&content) {
-                eprintln!("memorycastle: {rel}: skipped, still the draft skeleton; fill it in or delete it");
+            // Untouched historical notes (identical content_hash already live
+            // in the store) are skipped immediately so `sync` / `save --changed`
+            // never block on pre-existing multi-decision or legacy notes.
+            {
+                use sha2::{Digest, Sha256};
+                let hash = Sha256::digest(content.as_bytes()).to_vec();
+                let same: bool = self
+                    .conn
+                    .query_row(
+                        "SELECT content_hash FROM notes WHERE project_id = ?1 AND path = ?2 AND deleted_at IS NULL",
+                        rusqlite::params![project.id, rel],
+                        |r| r.get::<_, Vec<u8>>(0),
+                    )
+                    .ok()
+                    .is_some_and(|old| old == hash);
+                if same {
+                    unchanged += 1;
+                    if force || !crate::graph::has_note_code(&self.conn, project.id, &rel)? {
+                        crate::graph::refresh_note_code(&self.conn, project.id, &root, &rel)?;
+                    }
+                    continue;
+                }
+            }
+            // Validate BEFORE mutating headers on disk or committing to the DB:
+            // invalid drafts stay intact on disk and prior indexed decisions survive.
+            let source_scoped = crate::draft::is_source_scoped(&self.conn, project.id, &rel);
+            let issues = crate::validate::validate_save(Some(&self.conn), project.id, &rel, &content, source_scoped);
+            if !issues.is_empty() {
+                for iss in &issues {
+                    eprintln!("memorycastle: {}", iss.format_cli());
+                }
+                blocked.extend(issues);
                 continue;
             }
-            // Attribution never depends on the writer: a missing Author or
-            // Date is filled from the session and the file name, in the file.
+            // Safe autofix: deduplicate exact duplicate paths in `Files:` and
+            // fill missing attribution headers from reliable local metadata.
+            let mut disk_updated = false;
+            if let Some(deduped) = crate::validate::dedupe_files_header(&content) {
+                content = deduped;
+                disk_updated = true;
+            }
             if let Some(filled) = store::fill_header(&content, &rel, user.as_deref(), agent.as_deref()) {
-                std::fs::write(f, &filled).map_err(|e| err!("{}: {e}", f.display()))?;
                 eprintln!("memorycastle: {rel}: header filled ({})", filled.lines().nth(1).unwrap_or("").trim());
                 content = filled;
+                disk_updated = true;
+            }
+            if disk_updated {
+                std::fs::write(f, &content).map_err(|e| err!("{}: {e}", f.display()))?;
             }
             let changed = match store::save_note(&mut self.conn, &project, &rel, &content, &SaveOptions { source, force })? {
                 SaveOutcome::Added => { added += 1; changed_rel.push(rel.clone()); true }
@@ -257,7 +317,7 @@ impl Context {
                 }
             }
         }
-        let embedded = if keyword_only || !cfg!(feature = "ort") { 0 } else { self.embed_or_defer(project.id)? };
+        let embedded = if keyword_only || !embed::has_runtime() { 0 } else { self.embed_or_defer(project.id)? };
         // What the store can say about the notes that changed, against the
         // rest; an unchanged note was flagged when it was saved.
         for rel in &changed_rel {
@@ -268,7 +328,7 @@ impl Context {
                 }
             }
         }
-        Ok((added, updated, unchanged, embedded))
+        Ok(SaveBatchReport { added, updated, unchanged, embedded, blocked })
     }
 
     /// Saves text (from an agent) as a note at `rel_path` in the current project.
@@ -281,7 +341,7 @@ impl Context {
         if let Some(r) = self.repo.as_ref().map(|r| r.root.clone()).filter(|_| force || outcome != SaveOutcome::Unchanged || !crate::graph::has_note_code(&self.conn, project.id, rel_path).unwrap_or(false)) {
             crate::graph::refresh_note_code(&self.conn, project.id, &r, rel_path)?;
         }
-        let embedded = if keyword_only || !cfg!(feature = "ort") { 0 } else { self.embed_or_defer(project.id)? };
+        let embedded = if keyword_only || !embed::has_runtime() { 0 } else { self.embed_or_defer(project.id)? };
         Ok((outcome, embedded))
     }
 
@@ -343,7 +403,7 @@ impl Context {
     /// With `new_space`, embeds into a fresh space and swaps it in when done.
     pub fn reindex(&mut self, new_space: bool, keyword_only: bool) -> Result<(usize, usize)> {
         let chunks = store::rechunk(&mut self.conn, None)?;
-        if keyword_only || !cfg!(feature = "ort") {
+        if keyword_only || !embed::has_runtime() {
             return Ok((chunks, 0));
         }
         let def = embed::default_space_def();
@@ -355,10 +415,19 @@ impl Context {
             self.embedder()?;
             let Context { conn, embedder, .. } = self;
             let n = store::embed_missing(conn, &building, embedder.as_deref_mut().unwrap(), None)?;
+            let _ = crate::learned::reembed_space(conn, building.id, embedder.as_deref_mut().unwrap())?;
             embed::activate_space(&mut self.conn, building.id)?;
             return Ok((chunks, n));
         }
         let n = self.embed_pending(None)?;
+        if let Some(space) = embed::active_space(&self.conn)? {
+            if self.embedder.is_none() {
+                let _ = self.embedder();
+            }
+            if let Some(e) = self.embedder.as_deref_mut() {
+                let _ = crate::learned::reembed_space(&self.conn, space.id, e)?;
+            }
+        }
         Ok((chunks, n))
     }
 }

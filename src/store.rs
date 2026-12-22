@@ -53,12 +53,28 @@ pub fn save_note(
             return Ok(SaveOutcome::Unchanged);
         }
     }
+    // Validate dated decision notes before ANY database/index mutation so an
+    // invalid edit never replaces a valid indexed decision (and `--force` only
+    // overrides secret detection, never structural journal validation).
+    let source_scoped = crate::draft::is_source_scoped(conn, project.id, rel_path);
+    let val_issues = crate::validate::validate_save(Some(conn), project.id, rel_path, content, source_scoped);
+    if !val_issues.is_empty() {
+        return Err(err!("{}", crate::validate::format_blocking(&val_issues)));
+    }
     let fallback = Path::new(rel_path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let title = chunk::title_of(content, &fallback);
+    let fm = chunk::frontmatter(content);
     let supersedes = chunk::supersedes(content).map(|t| crate::graph::resolve_note_ref(rel_path, &t));
     let author = chunk::author(content);
     let dated = chunk::dated(content);
     let source = author.as_deref().unwrap_or(opts.source);
+    let note_slug = fm.id.as_deref().unwrap_or("");
+    let status = fm.status.as_deref().unwrap_or("");
+    let scope = fm.scope.as_deref().unwrap_or("");
+    let invariant = fm.invariant.as_deref().unwrap_or("");
+    let tests_json = serde_json::to_string(&fm.tests).unwrap_or_else(|_| "[]".to_string());
+    let evidence_json = serde_json::to_string(&fm.evidence).unwrap_or_else(|_| "[]".to_string());
+    let meta_json = if fm.is_empty() { "{}".to_string() } else { serde_json::to_string(&fm).unwrap_or_else(|_| "{}".to_string()) };
     let words = content.split_whitespace().count();
     if words > crate::limits::NOTE_MAX_WORDS {
         eprintln!("memorycastle: {rel_path}: {words} words; split it into notes of one decision each so search returns the answer, not a document");
@@ -80,16 +96,16 @@ pub fn save_note(
     let (note_id, outcome) = match existing {
         Some((id, _, _)) => {
             tx.execute(
-                "UPDATE notes SET title = ?1, content = ?2, content_hash = ?3, source = ?4, saved_at = ?5, deleted_at = NULL, supersedes = ?7, dated = ?8 WHERE id = ?6",
-                params![title, content, hash, source, now, id, supersedes, dated],
+                "UPDATE notes SET title = ?1, content = ?2, content_hash = ?3, source = ?4, saved_at = ?5, deleted_at = NULL, supersedes = ?7, dated = ?8, note_slug = ?9, status = ?10, scope = ?11, invariant = ?12, tests_json = ?13, evidence_json = ?14, meta_json = ?15 WHERE id = ?6",
+                params![title, content, hash, source, now, id, supersedes, dated, note_slug, status, scope, invariant, tests_json, evidence_json, meta_json],
             )?;
             (id, SaveOutcome::Updated)
         }
         None => {
             tx.execute(
-                "INSERT INTO notes(project_id, path, title, content, content_hash, source, saved_at, deleted_at, supersedes, dated)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9)",
-                params![project.id, rel_path, title, content, hash, source, now, supersedes, dated],
+                "INSERT INTO notes(project_id, path, title, content, content_hash, source, saved_at, deleted_at, supersedes, dated, note_slug, status, scope, invariant, tests_json, evidence_json, meta_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                params![project.id, rel_path, title, content, hash, source, now, supersedes, dated, note_slug, status, scope, invariant, tests_json, evidence_json, meta_json],
             )?;
             (tx.last_insert_rowid(), SaveOutcome::Added)
         }
@@ -151,6 +167,7 @@ pub fn save_note(
         }
     }
     tx.commit()?;
+    crate::draft::clear_source_scoped(conn, project.id, rel_path);
     Ok(outcome)
 }
 
@@ -184,7 +201,12 @@ pub fn embed_missing(
         let map = |r: &rusqlite::Row| -> rusqlite::Result<(i64, i64, String)> {
             let heading: String = r.get(2)?;
             let text: String = r.get(3)?;
-            Ok((r.get(0)?, r.get(1)?, space.def.doc_text(&heading, &text)))
+            let doc = if crate::embed::static_emb::is_static_space(&space.def) && !heading.is_empty() {
+                format!("{heading} {text}")
+            } else {
+                space.def.doc_text(&heading, &text)
+            };
+            Ok((r.get(0)?, r.get(1)?, doc))
         };
         let rows = match project_id {
             Some(pid) => stmt.query_map(params![space.id, pid], map)?.collect::<rusqlite::Result<Vec<_>>>()?,
@@ -203,31 +225,65 @@ pub fn embed_missing(
     // on the CPU (measured: 200 ms per chunk alone, 190 ms per chunk in a
     // batch of 8). One chunk per call keeps peak RSS close to the query path.
     let dims = space.def.dims;
-    let mut floats: Vec<f32> = Vec::with_capacity(dims);
+    let is_static = crate::embed::static_emb::is_static_space(&space.def);
+    let batch_sz = embedder.preferred_batch_size().max(crate::limits::EMBED_BATCH);
+    let mut floats: Vec<f32> = Vec::with_capacity(dims * batch_sz);
     let mut blob: Vec<u8> = Vec::with_capacity(dims * 2);
     let mut done = 0usize;
-    for batch in pending.chunks(crate::limits::EMBED_BATCH) {
-        floats.clear();
-        let texts: Vec<&str> = batch.iter().map(|p| p.2.as_str()).collect();
-        embedder.embed(&texts, &mut floats)?;
-        if floats.len() != texts.len() * dims {
-            return Err(err!("embedder returned {} floats for {} texts", floats.len(), texts.len()));
-        }
-        let tx = conn.transaction()?;
-        {
-            let mut ins = tx.prepare_cached(
-                "INSERT OR REPLACE INTO vectors(chunk_id, space_id, project_id, vec) VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            for (i, (chunk_id, pid, _)) in batch.iter().enumerate() {
-                embed::encode_f16(&floats[i * dims..(i + 1) * dims], &mut blob);
-                ins.execute(params![chunk_id, space.id, pid, blob])?;
+    if is_static {
+        // Group all static-vector writes into large transactions (up to 4096 rows)
+        // and invalidate `vector_bits` once per project instead of once per batch.
+        let mut touched_pids = std::collections::HashSet::new();
+        for tx_chunk in pending.chunks(4096) {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            {
+                let mut ins = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO vectors(chunk_id, space_id, project_id, vec) VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                for batch in tx_chunk.chunks(batch_sz) {
+                    floats.clear();
+                    let texts: Vec<&str> = batch.iter().map(|p| p.2.as_str()).collect();
+                    embedder.embed(&texts, &mut floats)?;
+                    if floats.len() != texts.len() * dims {
+                        return Err(err!("embedder returned {} floats for {} texts", floats.len(), texts.len()));
+                    }
+                    for (i, (chunk_id, pid, _)) in batch.iter().enumerate() {
+                        embed::encode_f16(&floats[i * dims..(i + 1) * dims], &mut blob);
+                        ins.execute(params![chunk_id, space.id, pid, blob])?;
+                        touched_pids.insert(*pid);
+                    }
+                    done += batch.len();
+                }
             }
+            tx.commit()?;
         }
-        if let Some((_, pid, _)) = batch.first() {
-            crate::search::invalidate_bits(&tx, *pid)?;
+        for pid in touched_pids {
+            crate::search::invalidate_bits(conn, pid)?;
         }
-        tx.commit()?;
-        done += batch.len();
+    } else {
+        for batch in pending.chunks(batch_sz) {
+            floats.clear();
+            let texts: Vec<&str> = batch.iter().map(|p| p.2.as_str()).collect();
+            embedder.embed(&texts, &mut floats)?;
+            if floats.len() != texts.len() * dims {
+                return Err(err!("embedder returned {} floats for {} texts", floats.len(), texts.len()));
+            }
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            {
+                let mut ins = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO vectors(chunk_id, space_id, project_id, vec) VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                for (i, (chunk_id, pid, _)) in batch.iter().enumerate() {
+                    embed::encode_f16(&floats[i * dims..(i + 1) * dims], &mut blob);
+                    ins.execute(params![chunk_id, space.id, pid, blob])?;
+                }
+            }
+            if let Some((_, pid, _)) = batch.first() {
+                crate::search::invalidate_bits(&tx, *pid)?;
+            }
+            tx.commit()?;
+            done += batch.len();
+        }
     }
     Ok(done)
 }
@@ -315,7 +371,7 @@ pub fn rechunk(conn: &mut Connection, project_id: Option<i64>) -> Result<usize> 
     let mut total = 0usize;
     for (note_id, pid, content) in notes {
         let chunks = chunk::split(&content);
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut kept: HashMap<String, Vec<u8>> = HashMap::new();
         if let Some(space) = &active {
             let mut stmt = tx.prepare_cached(
@@ -1254,6 +1310,1492 @@ pub fn canonical_section(name: &str) -> Option<&'static str> {
     SECTION_NAMES.iter().copied().find(|n| lower.starts_with(&n.to_ascii_lowercase()))
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct NoteMeta {
+    pub slug: String,
+    pub status: String,
+    pub scope: String,
+    pub invariant: String,
+    pub tests: Vec<String>,
+    pub evidence: Vec<String>,
+    pub fingerprint: String,
+}
+
+/// Compact hex fingerprint of a note's stored SHA-256 content hash.
+pub fn hex_fingerprint(hash: &[u8]) -> String {
+    hash.iter().take(6).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Read structured frontmatter metadata and content fingerprint for a note.
+pub fn note_meta(conn: &Connection, note_id: i64) -> Result<NoteMeta> {
+    let row = conn
+        .query_row(
+            "SELECT note_slug, status, scope, invariant, tests_json, evidence_json, content_hash FROM notes WHERE id = ?1",
+            [note_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Vec<u8>>(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((slug, status, scope, invariant, tests_json, evidence_json, hash)) = row else {
+        return Ok(NoteMeta::default());
+    };
+    Ok(NoteMeta {
+        slug,
+        status,
+        scope,
+        invariant,
+        tests: serde_json::from_str(&tests_json).unwrap_or_default(),
+        evidence: serde_json::from_str(&evidence_json).unwrap_or_default(),
+        fingerprint: hex_fingerprint(&hash),
+    })
+}
+
+/// Content fingerprints keyed by note id, for fact-level session deduplication.
+pub fn note_fingerprints(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, String>> {
+    let mut out = HashMap::with_capacity(ids.len());
+    let mut stmt = conn.prepare_cached("SELECT content_hash FROM notes WHERE id = ?1")?;
+    for &id in ids {
+        if let Some(hash) = stmt.query_row([id], |r| r.get::<_, Vec<u8>>(0)).optional()? {
+            out.insert(id, hex_fingerprint(&hash));
+        }
+    }
+    Ok(out)
+}
+
+/// Compact stable source identifier for a note: frontmatter `id` if present,
+/// else the file stem (e.g. `2026-12-18-early-delivery-acks`).
+pub fn source_id_for(slug: &str, path: &str) -> String {
+    if !slug.is_empty() {
+        slug.to_string()
+    } else {
+        Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string())
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StateEntry {
+    pub source_id: String,
+    pub path: String,
+    pub title: String,
+    pub status: String,
+    pub scope: String,
+    pub summary: String,
+    pub invariant: String,
+    pub tests: Vec<String>,
+    pub evidence: Vec<String>,
+    pub superseded_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct SubsystemState {
+    pub subsystem: String,
+    pub matched_by: String,
+    pub active: Vec<StateEntry>,
+    pub proposed: Vec<StateEntry>,
+    pub rejected: Vec<StateEntry>,
+    pub superseded: Vec<StateEntry>,
+    pub measurements: Vec<(String, String)>,
+    pub open_items: Vec<(String, String)>,
+}
+
+/// Derive current engineering state for a subsystem from live journals.
+/// Matches structured `scope` first (exact or dot-prefix), falling back to
+/// path/title substring matching when no scoped notes exist.
+pub fn subsystem_state(conn: &Connection, project_id: i64, subsystem: &str) -> Result<SubsystemState> {
+    let sub = subsystem.trim();
+    let mut stmt = conn.prepare(
+        "SELECT id, path, title, note_slug, status, scope, invariant, tests_json, evidence_json, superseded_by
+         FROM notes
+         WHERE project_id = ?1 AND deleted_at IS NULL
+           AND (lower(scope) = lower(?2) OR lower(scope) LIKE lower(?2) || '.%')
+         ORDER BY (superseded_by IS NOT NULL),
+                  CASE lower(status) WHEN 'verified' THEN 0 WHEN 'implemented' THEN 1 WHEN 'accepted' THEN 2 WHEN '' THEN 2 WHEN 'proposed' THEN 3 WHEN 'rejected' THEN 4 WHEN 'abandoned' THEN 5 WHEN 'superseded' THEN 6 ELSE 2 END,
+                  saved_at DESC",
+    )?;
+    let mut matched_by = "scope".to_string();
+    let mut rows: Vec<(i64, String, String, String, String, String, String, String, String, Option<String>)> = stmt
+        .query_map(params![project_id, sub], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    if rows.is_empty() && !sub.is_empty() {
+        matched_by = "path_or_title".to_string();
+        let mut fallback = conn.prepare(
+            "SELECT id, path, title, note_slug, status, scope, invariant, tests_json, evidence_json, superseded_by
+             FROM notes
+             WHERE project_id = ?1 AND deleted_at IS NULL
+               AND (lower(path) LIKE '%' || lower(?2) || '%' OR lower(title) LIKE '%' || lower(?2) || '%')
+             ORDER BY (superseded_by IS NOT NULL),
+                      CASE lower(status) WHEN 'verified' THEN 0 WHEN 'implemented' THEN 1 WHEN 'accepted' THEN 2 WHEN '' THEN 2 WHEN 'proposed' THEN 3 WHEN 'rejected' THEN 4 WHEN 'abandoned' THEN 5 WHEN 'superseded' THEN 6 ELSE 2 END,
+                      saved_at DESC
+             LIMIT 40",
+        )?;
+        rows = fallback
+            .query_map(params![project_id, sub], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+    }
+
+    let mut state = SubsystemState {
+        subsystem: sub.to_string(),
+        matched_by,
+        ..Default::default()
+    };
+
+    for (id, path, title, slug, status, scope, invariant, tests_json, evidence_json, superseded_by) in rows {
+        let source_id = source_id_for(&slug, &path);
+        let summary = if !invariant.is_empty() {
+            invariant.clone()
+        } else {
+            decision_sentence(conn, id)?.unwrap_or_else(|| title.clone())
+        };
+        let tests: Vec<String> = serde_json::from_str(&tests_json).unwrap_or_default();
+        let evidence: Vec<String> = serde_json::from_str(&evidence_json).unwrap_or_default();
+
+        if let Some(m) = section_body(conn, id, "Measured")? {
+            if let Some(first) = m.lines().map(str::trim).find(|l| !l.is_empty()) {
+                let s: String = first.trim_start_matches("- ").chars().take(160).collect();
+                state.measurements.push((source_id.clone(), s));
+            }
+        }
+        if let Some(o) = section_body(conn, id, "Open")? {
+            for line in o.lines().map(str::trim).filter(|l| !l.is_empty()).take(3) {
+                let s: String = line.trim_start_matches("- ").chars().take(160).collect();
+                state.open_items.push((source_id.clone(), s));
+            }
+        }
+
+        let entry = StateEntry {
+            source_id,
+            path,
+            title,
+            status: status.clone(),
+            scope,
+            summary,
+            invariant,
+            tests,
+            evidence,
+            superseded_by: superseded_by.clone(),
+        };
+        if superseded_by.is_some() || status.eq_ignore_ascii_case("superseded") {
+            state.superseded.push(entry);
+        } else if status.eq_ignore_ascii_case("rejected") || status.eq_ignore_ascii_case("abandoned") {
+            state.rejected.push(entry);
+        } else if status.eq_ignore_ascii_case("proposed") {
+            state.proposed.push(entry);
+        } else {
+            state.active.push(entry);
+        }
+    }
+    Ok(state)
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct ImpactReport {
+    pub files: Vec<String>,
+    pub affected_defs: Vec<String>,
+    pub invariants: Vec<(String, String)>,
+    pub rejected: Vec<(String, String)>,
+    pub notes: Vec<StateEntry>,
+    pub tests: Vec<String>,
+}
+
+/// Analyze changed files and line numbers against indexed definitions and notes.
+/// Returns affected contracts/invariants, rejected approaches, and the minimal
+/// union of regression tests named in affected notes.
+pub fn impact_for_changes(
+    conn: &Connection,
+    project_id: i64,
+    changes: &[(String, Vec<u32>)],
+) -> Result<ImpactReport> {
+    use std::collections::{BTreeSet, HashSet};
+    let mut report = ImpactReport::default();
+    let mut seen_notes: HashSet<i64> = HashSet::new();
+    let mut seen_defs: HashSet<String> = HashSet::new();
+    let mut test_set: BTreeSet<String> = BTreeSet::new();
+
+    for (path, lines) in changes {
+        if !report.files.contains(path) {
+            report.files.push(path.clone());
+        }
+        let mut candidate_notes = crate::graph::notes_for(conn, project_id, crate::graph::Kind::File, path)?;
+        for &line in lines {
+            if let Some(d) = crate::code::def_enclosing(conn, project_id, path, line)? {
+                let label = format!("{}::{} ({}:{})", d.path, d.name, d.line, d.end);
+                if seen_defs.insert(label.clone()) {
+                    report.affected_defs.push(label);
+                }
+                for n in crate::graph::notes_for_def(conn, project_id, &d)? {
+                    if !candidate_notes.iter().any(|o| o.id == n.id) {
+                        candidate_notes.push(n);
+                    }
+                }
+            }
+        }
+        for n in candidate_notes {
+            if !seen_notes.insert(n.id) {
+                continue;
+            }
+            let meta = note_meta(conn, n.id)?;
+            let source_id = source_id_for(&meta.slug, &n.path);
+            let summary = if !meta.invariant.is_empty() {
+                meta.invariant.clone()
+            } else {
+                decision_sentence(conn, n.id)?.unwrap_or_else(|| n.title.clone())
+            };
+            for t in &meta.tests {
+                test_set.insert(t.clone());
+            }
+            if !meta.invariant.is_empty() && n.superseded_by.is_none() {
+                report.invariants.push((source_id.clone(), meta.invariant.clone()));
+            }
+            if (meta.status == "rejected" || meta.status == "abandoned") && n.superseded_by.is_none() {
+                report.rejected.push((source_id.clone(), summary.clone()));
+            }
+            report.notes.push(StateEntry {
+                source_id,
+                path: n.path,
+                title: n.title,
+                status: meta.status,
+                scope: meta.scope,
+                summary,
+                invariant: meta.invariant,
+                tests: meta.tests,
+                evidence: meta.evidence,
+                superseded_by: n.superseded_by,
+            });
+        }
+    }
+    report.tests = test_set.into_iter().collect();
+    Ok(report)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ComparableMeasurement {
+    pub source_id: String,
+    pub path: String,
+    pub text: String,
+    pub score: usize,
+    pub comparable_terms: Vec<String>,
+    pub dated: i64,
+}
+
+fn workload_tokens(s: &str) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let lower = s.to_ascii_lowercase().replace(',', "");
+    for raw in lower.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '.') {
+        let tok = raw.trim_matches(|c: char| c == '.' || c == '-');
+        if tok.is_empty() {
+            continue;
+        }
+        // Normalize common workload synonyms.
+        match tok {
+            "10000" | "10k" => { out.insert("10k".into()); }
+            "100000" | "100k" => { out.insert("100k".into()); }
+            "150000" | "150k" => { out.insert("150k".into()); }
+            "30s" | "30-second" | "30-sec" => { out.insert("30s".into()); }
+            "sec" | "second" | "seconds" => { out.insert("seconds".into()); }
+            "fixed" | "fixed-rate" => { out.insert("fixed-rate".into()); }
+            "ms" | "millis" | "milliseconds" => { out.insert("ms".into()); }
+            _ if tok.len() >= 2 => { out.insert(tok.to_string()); }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn trim_complete_fact(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let prefix: String = trimmed.chars().take(max_chars).collect();
+    if let Some(dot) = prefix.rfind(". ") {
+        if dot > max_chars / 3 {
+            return prefix[..=dot].trim().to_string();
+        }
+    }
+    if let Some(semi) = prefix.rfind("; ") {
+        if semi > max_chars / 3 {
+            return prefix[..semi].trim().to_string();
+        }
+    }
+    if let Some(sp) = prefix.rfind(' ') {
+        return format!("{}…", prefix[..sp].trim_end_matches([',', ';', ':']));
+    }
+    prefix
+}
+
+fn normalize_metric_family(s: &str) -> Option<&'static str> {
+    let l = s.to_ascii_lowercase();
+    if l.contains("accept") {
+        Some("acceptance")
+    } else if l.contains("persist") {
+        Some("persistence")
+    } else if l.contains("deliver") {
+        Some("delivery")
+    } else if l.contains("receipt") {
+        Some("receipt")
+    } else {
+        None
+    }
+}
+
+/// Normalize phrase-level duration expressions before token parsing
+/// (e.g. `"half a minute"` -> `"30s"`, `"a minute"` -> `"60s"`, `"two minutes"` -> `"120s"`).
+fn normalize_duration_phrases(s: &str) -> String {
+    s.to_ascii_lowercase()
+        .replace("half a minute", "30s")
+        .replace("half minute", "30s")
+        .replace("two minutes", "120s")
+        .replace("one minute", "60s")
+        .replace("a minute", "60s")
+}
+
+#[derive(Debug, Clone, Default)]
+struct MeasurementSpec {
+    percentiles: Vec<String>,
+    metric_families: Vec<&'static str>,
+    session_counts: Vec<u64>,
+    composite_counts: Vec<String>,
+    throughput_rates: Vec<u64>,
+    durations_secs: Vec<u64>,
+}
+
+fn is_percentile_token(t: &str) -> bool {
+    let Some(rest) = t.strip_prefix('p') else { return false };
+    if rest.is_empty() {
+        return false;
+    }
+    let mut dots = 0;
+    for ch in rest.chars() {
+        if ch == '.' {
+            dots += 1;
+            if dots > 1 {
+                return false;
+            }
+        } else if !ch.is_ascii_digit() {
+            return false;
+        }
+    }
+    let val = rest.parse::<f64>().unwrap_or(-1.0);
+    (0.0..=100.0).contains(&val)
+}
+
+fn parse_duration_secs(tok: &str, next: &str) -> Option<u64> {
+    if let Some(rest) = tok.strip_suffix("-second").or_else(|| tok.strip_suffix("-seconds")).or_else(|| tok.strip_suffix("-sec")) {
+        return rest.parse::<u64>().ok();
+    }
+    if let Some(rest) = tok.strip_suffix('s') {
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) && !tok.ends_with("/s") {
+            return rest.parse::<u64>().ok();
+        }
+    }
+    if let Some(rest) = tok.strip_suffix('m') {
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            return rest.parse::<u64>().ok().map(|v| v * 60);
+        }
+    }
+    if let Ok(v) = tok.parse::<u64>() {
+        if matches!(next, "s" | "sec" | "secs" | "second" | "seconds") {
+            return Some(v);
+        }
+        if matches!(next, "m" | "min" | "mins" | "minute" | "minutes") {
+            return Some(v * 60);
+        }
+    }
+    None
+}
+
+fn parse_scaled_number(tok: &str) -> Option<u64> {
+    let clean = tok.trim().to_ascii_lowercase().replace(',', "");
+    if let Some(rest) = clean.strip_suffix('k') {
+        rest.parse::<u64>().ok().map(|v| v * 1000)
+    } else if let Some(rest) = clean.strip_suffix('m') {
+        rest.parse::<u64>().ok().map(|v| v * 1_000_000)
+    } else {
+        clean.parse::<u64>().ok()
+    }
+}
+
+fn md_heading_level(line: &str) -> Option<usize> {
+    let t = line.trim_start();
+    let hashes = t.bytes().take_while(|&b| b == b'#').count();
+    if hashes > 0 && hashes <= 6 && t.as_bytes().get(hashes).is_some_and(|&b| b == b' ' || b == b'\t') {
+        Some(hashes)
+    } else {
+        None
+    }
+}
+
+fn is_planning_heading(line: &str) -> bool {
+    let low = line.trim().to_ascii_lowercase();
+    low.contains("next experiment")
+        || low.contains("next step")
+        || low.contains("future work")
+        || low.contains("todo")
+}
+
+/// Remove planning/future sections and their deeper child headings while
+/// preserving peer or higher-level headings that follow them (e.g. `## Trial B`).
+fn strip_future_sections(md: &str) -> String {
+    let mut out = String::new();
+    let mut skip_level: Option<usize> = None;
+    for line in md.lines() {
+        if let Some(level) = md_heading_level(line) {
+            if let Some(sl) = skip_level {
+                if level <= sl {
+                    skip_level = None;
+                } else {
+                    continue;
+                }
+            }
+            if is_planning_heading(line) {
+                skip_level = Some(level);
+                continue;
+            }
+        } else if skip_level.is_some() {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Extract typed decimal percentile (`p95`, `p99`, `p99.9`), session/user count,
+/// throughput-rate, and duration constraints from a query or measurement text.
+/// Preserves punctuation boundaries (`,`, `;`, `.`, newline) so `"sessions, 500"`
+/// or `"sessions.\n3. Increase"` never bind subgroup/list numbers as session counts.
+fn parse_measurement_spec(s: &str) -> MeasurementSpec {
+    let low = normalize_duration_phrases(s);
+    let mut spec = MeasurementSpec::default();
+    // Insert explicit boundary markers `§` for clause/line breaks while keeping
+    // thousands commas inside digits (`10,000`) intact.
+    let chars: Vec<char> = low.chars().collect();
+    let mut norm = String::with_capacity(low.len() + 16);
+    for i in 0..chars.len() {
+        let c = chars[i];
+        let prev_d = i > 0 && chars[i - 1].is_ascii_digit();
+        let next_d = chars.get(i + 1).is_some_and(char::is_ascii_digit);
+        match c {
+            '\n' | '\r' | '|' | ';' | '(' | ')' | '[' | ']' | '"' => norm.push_str(" § "),
+            ',' if prev_d && next_d => norm.push(','),
+            ',' | '?' | '!' => norm.push_str(" § "),
+            '.' if prev_d && next_d => norm.push('.'),
+            '.' => norm.push_str(" § "),
+            ':' if prev_d && next_d => norm.push(':'),
+            ':' => norm.push(':'),
+            _ => norm.push(c),
+        }
+    }
+    let raw_toks: Vec<&str> = norm
+        .split_whitespace()
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    for i in 0..raw_toks.len() {
+        let t = raw_toks[i];
+        if t == "§" {
+            continue;
+        }
+        let prev = if i > 0 { raw_toks[i - 1] } else { "" };
+        let next = raw_toks.get(i + 1).copied().unwrap_or("");
+        let next2 = raw_toks.get(i + 2).copied().unwrap_or("");
+        let prev_clean = prev.trim_end_matches([':', '=']);
+        let next_is_bound = next == "§" || next.is_empty();
+        let next2_is_bound = next2 == "§" || next2.is_empty();
+        if let Some(fam) = normalize_metric_family(t) {
+            if !spec.metric_families.contains(&fam) {
+                spec.metric_families.push(fam);
+            }
+        }
+        if is_percentile_token(t) && !spec.percentiles.iter().any(|p| p == t) {
+            spec.percentiles.push(t.to_string());
+            continue;
+        }
+        let next_dur = if next_is_bound { "" } else { next };
+        if let Some(secs) = parse_duration_secs(t, next_dur) {
+            if !spec.durations_secs.contains(&secs) {
+                spec.durations_secs.push(secs);
+            }
+            continue;
+        }
+        // Check throughput suffix attached directly (e.g. `5k/s`, `10000/s`, `2k/sec`).
+        if let Some(num_part) = t.strip_suffix("/s").or_else(|| t.strip_suffix("/sec")) {
+            if let Some(v) = parse_scaled_number(num_part) {
+                if !spec.throughput_rates.contains(&v) {
+                    spec.throughput_rates.push(v);
+                }
+            }
+            continue;
+        }
+        // Check slash-delimited multi-count breakdown (e.g. `500/3/487/9 sessions`) so
+        // composite counts are matched strictly rather than silently dropped.
+        if t.contains('/') {
+            let segs: Vec<&str> = t.split('/').collect();
+            if segs.len() >= 2 && segs.iter().all(|seg| parse_scaled_number(seg).is_some()) {
+                let norm_cc = segs
+                    .iter()
+                    .map(|seg| parse_scaled_number(seg).unwrap().to_string())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if !spec.composite_counts.contains(&norm_cc) {
+                    spec.composite_counts.push(norm_cc);
+                }
+                continue;
+            }
+        }
+        let Some(v) = parse_scaled_number(t) else { continue };
+        // Explicit key=value forms (`sessions=10000`, `connected 10000`) with NO clause break.
+        let is_rate = !next_is_bound
+            && (next == "messages/s"
+                || next == "msg/s"
+                || next == "msgs/s"
+                || next == "sends/s"
+                || next == "req/s"
+                || next == "rps"
+                || (next == "per" && !next2_is_bound && next2.starts_with("sec"))
+                || ((next.starts_with("msg") || next.starts_with("message")) && !next2_is_bound && next2.starts_with("per")));
+        let prev_is_label = prev != "§"
+            && matches!(prev_clean, "connected" | "connections" | "sessions" | "users" | "concurrent" | "clients");
+        let next_is_session = !next_is_bound
+            && (next.starts_with("session")
+                || next.starts_with("user")
+                || next.starts_with("concurrent")
+                || next.starts_with("conn")
+                || next.starts_with("socket"));
+        let next2_is_session = !next_is_bound
+            && !next2_is_bound
+            && (next == "connected" || next == "concurrent" || next == "local" || next == "active")
+            && (next2.starts_with("session") || next2.starts_with("user") || next2.starts_with("conn"));
+        // Exclude tiny un-contextualized list numbers even if preceded by `sessions:`.
+        let is_session = next_is_session || next2_is_session || (prev_is_label && (prev.ends_with(':') || prev.ends_with('=') || prev_clean == "connected" || v >= 10));
+        if is_rate {
+            if !spec.throughput_rates.contains(&v) {
+                spec.throughput_rates.push(v);
+            }
+        } else if is_session {
+            if !spec.session_counts.contains(&v) {
+                spec.session_counts.push(v);
+            }
+        }
+    }
+    spec
+}
+
+/// Strictly verify whether a candidate text satisfies all percentile, duration,
+/// session-count, and throughput-rate constraints requested by `q_spec`.
+fn satisfies_measurement_spec(q_spec: &MeasurementSpec, cand_spec: &MeasurementSpec) -> bool {
+    for p in &q_spec.percentiles {
+        if !cand_spec.percentiles.iter().any(|cp| cp == p) {
+            return false;
+        }
+    }
+    if !q_spec.composite_counts.is_empty() {
+        if !q_spec.composite_counts.iter().all(|cc| cand_spec.composite_counts.contains(cc)) {
+            return false;
+        }
+    }
+    if !q_spec.session_counts.is_empty() {
+        if cand_spec.session_counts.is_empty() {
+            return false;
+        }
+        if !q_spec.session_counts.iter().any(|qv| cand_spec.session_counts.contains(qv)) {
+            return false;
+        }
+    }
+    if !q_spec.throughput_rates.is_empty() {
+        if !q_spec.throughput_rates.iter().any(|qv| cand_spec.throughput_rates.contains(qv)) {
+            return false;
+        }
+    }
+    if !q_spec.durations_secs.is_empty() {
+        if cand_spec.durations_secs.is_empty() {
+            return false;
+        }
+        if !q_spec.durations_secs.iter().any(|qv| cand_spec.durations_secs.contains(qv)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Describe the explicit constraints in a metric query so a missing-match
+/// answer clearly names what condition was unavailable.
+pub fn measurement_query_conditions(query: &str) -> String {
+    let spec = parse_measurement_spec(query);
+    let mut parts = Vec::new();
+    if !spec.percentiles.is_empty() {
+        parts.push(format!("percentile={}", spec.percentiles.join(",")));
+    }
+    if !spec.composite_counts.is_empty() {
+        parts.push(format!("breakdown={}", spec.composite_counts.join(",")));
+    }
+    if !spec.session_counts.is_empty() {
+        parts.push(format!("sessions={}", spec.session_counts.iter().map(u64::to_string).collect::<Vec<_>>().join(",")));
+    }
+    if !spec.throughput_rates.is_empty() {
+        parts.push(format!("rate={}/s", spec.throughput_rates.iter().map(u64::to_string).collect::<Vec<_>>().join(",")));
+    }
+    if !spec.durations_secs.is_empty() {
+        parts.push(format!("duration={}s", spec.durations_secs.iter().map(u64::to_string).collect::<Vec<_>>().join(",")));
+    }
+    if parts.is_empty() {
+        "requested metric/workload".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// True if `query` asks for an explicit latency/percentile metric (`p50`, `p95`, `p99`, `p99.9`, `ms`, `latency`).
+pub fn query_wants_metric(query: &str) -> bool {
+    let low = query.to_ascii_lowercase();
+    low.split(|c: char| c.is_whitespace() || matches!(c, '|' | ':' | ';' | ',' | '(' | ')' | '[' | ']' | '"' | '?'))
+        .map(|t| t.trim_matches('.'))
+        .any(|t| is_percentile_token(t) || matches!(t, "ms" | "latency"))
+}
+
+/// Rank `Measured` bullets across live notes by workload/metric comparability
+/// before using date/recency as a tie-breaker. Strictly rejects incompatible
+/// percentiles (e.g. p95 for p99), incompatible session counts (10k for 50k),
+/// and throughput-vs-session unit mismatches.
+pub fn find_comparable_measurement(
+    conn: &Connection,
+    project_id: i64,
+    query: &str,
+) -> Result<Option<ComparableMeasurement>> {
+    let q_toks = workload_tokens(query);
+    if q_toks.is_empty() {
+        return Ok(None);
+    }
+    let q_spec = parse_measurement_spec(query);
+    let wants_metric = query_wants_metric(query);
+    let key_metrics: &[&str] = &["p50", "p95", "p99", "ms", "10k", "100k", "150k", "30s", "peak", "persistence", "fixed-rate", "reconnect"];
+    let mut stmt = conn.prepare(
+        "SELECT n.id, n.path, n.note_slug, coalesce(n.dated, n.saved_at), s.body
+         FROM notes n JOIN sections s ON s.note_id = n.id
+         WHERE n.project_id = ?1 AND n.deleted_at IS NULL AND n.superseded_by IS NULL AND s.name = 'Measured'",
+    )?;
+    let mut best: Option<ComparableMeasurement> = None;
+    for row in stmt.query_map([project_id], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, String>(4)?))
+    })? {
+        let (_id, path, slug, dated, body) = row?;
+        for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let clean = line.trim_start_matches("- ").trim();
+            if clean.is_empty() {
+                continue;
+            }
+            let cand_spec = parse_measurement_spec(clean);
+            if !satisfies_measurement_spec(&q_spec, &cand_spec) {
+                continue;
+            }
+            let l_toks = workload_tokens(clean);
+            let mut matched: Vec<String> = q_toks.intersection(&l_toks).cloned().collect();
+            if matched.is_empty() {
+                continue;
+            }
+            if wants_metric && !matched.iter().any(|t| is_percentile_token(t) || matches!(t.as_str(), "ms" | "latency")) {
+                continue;
+            }
+            matched.sort();
+            let weighted_score: usize = matched
+                .iter()
+                .map(|t| if key_metrics.contains(&t.as_str()) { 3 } else { 1 })
+                .sum();
+            let better = match &best {
+                None => true,
+                Some(b) => (weighted_score, dated) > (b.score, b.dated),
+            };
+            if better {
+                best = Some(ComparableMeasurement {
+                    source_id: source_id_for(&slug, &path),
+                    path: path.clone(),
+                    text: trim_complete_fact(clean, 240),
+                    score: weighted_score,
+                    comparable_terms: matched,
+                    dated,
+                });
+            }
+        }
+    }
+    Ok(best)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ConflictPair {
+    pub source_id: String,
+    pub path: String,
+    pub contradicts: String,
+}
+
+/// Detect active (non-superseded) notes declaring `contradicts:` in frontmatter.
+pub fn detect_conflicts(conn: &Connection, project_id: i64, scope_prefix: Option<&str>) -> Result<Vec<ConflictPair>> {
+    let mut stmt = conn.prepare(
+        "SELECT path, note_slug, scope, meta_json FROM notes
+         WHERE project_id = ?1 AND deleted_at IS NULL AND superseded_by IS NULL AND meta_json != '{}'",
+    )?;
+    let mut out = Vec::new();
+    for row in stmt.query_map([project_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+    })? {
+        let (path, slug, scope, meta_json) = row?;
+        if let Some(pref) = scope_prefix {
+            let p = pref.to_ascii_lowercase();
+            let s = scope.to_ascii_lowercase();
+            if !p.is_empty() && s != p && !s.starts_with(&format!("{p}.")) {
+                continue;
+            }
+        }
+        let Ok(fm) = serde_json::from_str::<chunk::Frontmatter>(&meta_json) else { continue };
+        for c in fm.contradicts {
+            if !c.is_empty() {
+                out.push(ConflictPair {
+                    source_id: source_id_for(&slug, &path),
+                    path: path.clone(),
+                    contradicts: c,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+pub struct BriefCandidate {
+    pub note_id: i64,
+    pub path: String,
+    pub title: String,
+    pub meta: NoteMeta,
+    pub decision: Option<String>,
+    pub overlap: usize,
+    pub is_tool: bool,
+    pub dated: i64,
+}
+
+/// Recall candidate notes for `brief` without being choked by `search`'s
+/// single-hit confidence/policy gate. Expands common engineering aliases and
+/// scores by distinct task concepts covered so a multi-concept invariant
+/// (e.g. `fanout` + `ack`) beats an isolated single-word hit.
+pub fn brief_candidates(conn: &Connection, project_id: i64, task: &str, limit: usize) -> Result<Vec<BriefCandidate>> {
+    let lower = task.to_ascii_lowercase();
+    let mentions_mc = lower.contains("memorycastle") || lower.contains("memcastle") || lower.contains("graphify");
+    let mut expanded = lower.clone();
+    if lower.contains("acknowledg") { expanded.push_str(" ack acks"); }
+    if lower.contains("fanout") { expanded.push_str(" fan-out"); }
+    if lower.contains("copies") || lower.contains("copy") { expanded.push_str(" clone copy"); }
+    if lower.contains("persist") { expanded.push_str(" wal persist"); }
+
+    let q_words: std::collections::HashSet<String> = crate::search::content_words(&expanded).into_iter().collect();
+    if q_words.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT id, path, title, note_slug, status, scope, invariant, tests_json, evidence_json, content_hash, coalesce(dated, saved_at), content
+         FROM notes
+         WHERE project_id = ?1 AND deleted_at IS NULL AND superseded_by IS NULL",
+    )?;
+    let mut out = Vec::new();
+    let is_tool_text = |s: &str| {
+        let l = s.to_ascii_lowercase();
+        l.contains("memorycastle")
+            || l.contains("memcastle")
+            || l.contains("graphify")
+            || l.contains("graph-comparison")
+            || l.contains("tool-comparison")
+            || l.contains("-review")
+            || l.contains("-retest")
+            || l.contains("benchmark-cognee")
+            || l.contains("benchmark-mem0")
+    };
+    let lower_q = task.to_ascii_lowercase();
+    let mut alias_extra = String::new();
+    if lower_q.contains("acknowledg") || lower_q.contains("ack") {
+        alias_extra.push_str(" ack acks acknowledgment confirmation receipt");
+    }
+    if lower_q.contains("fanout") || lower_q.contains("fan-out") {
+        alias_extra.push_str(" fanout fan-out worker");
+    }
+    if lower_q.contains("losing") || lower_q.contains("preserv") || lower_q.contains("keep") {
+        alias_extra.push_str(" preserve survive keep reset");
+    }
+    let q_words_ext: std::collections::HashSet<String> = crate::search::content_words(&format!("{lower_q} {alias_extra}")).into_iter().collect();
+    // Extract explicit symbol names (containing `_` or `::`) from the task for exact boosting.
+    let explicit_syms: Vec<String> = task
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '`' | '"' | '\''))
+        .filter(|t| t.len() >= 4 && (t.contains('_') || t.contains("::")))
+        .map(|t| t.trim_end_matches('.').to_string())
+        .collect();
+
+    for row in stmt.query_map([project_id], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, String>(8)?,
+            r.get::<_, Vec<u8>>(9)?,
+            r.get::<_, i64>(10)?,
+            r.get::<_, String>(11)?,
+        ))
+    })? {
+        let (id, path, title, slug, status, scope, invariant, tests_json, evidence_json, hash, dated, content) = row?;
+        let decision = decision_sentence(conn, id)?;
+        let file_name = std::path::Path::new(&path).file_name().and_then(|s| s.to_str()).unwrap_or(&path);
+        let is_tool = !mentions_mc
+            && (is_tool_text(file_name)
+                || is_tool_text(&title)
+                || is_tool_text(&invariant)
+                || decision.as_deref().is_some_and(is_tool_text));
+        let mut hay = format!("{path} {title} {scope} {invariant} ");
+        hay.push_str(&content.chars().take(1600).collect::<String>());
+        let n_words: std::collections::HashSet<String> = crate::search::content_words(&hay).into_iter().collect();
+        let body_overlap = q_words_ext.intersection(&n_words).count();
+        if body_overlap == 0 && explicit_syms.is_empty() {
+            continue;
+        }
+        // Weight title + invariant + Decision coverage 2x higher than incidental context words.
+        let head_text = format!("{title} {invariant} {}", decision.as_deref().unwrap_or(""));
+        let head_words: std::collections::HashSet<String> = crate::search::content_words(&head_text).into_iter().collect();
+        let head_overlap = q_words_ext.intersection(&head_words).count();
+        let sym_boost: usize = explicit_syms
+            .iter()
+            .filter(|s| {
+                let short = s.rsplit("::").next().unwrap_or(s);
+                content.contains(s.as_str()) || content.contains(short)
+            })
+            .count()
+            * 5;
+        let overlap = body_overlap + head_overlap + sym_boost;
+        if overlap == 0 {
+            continue;
+        }
+        let meta = NoteMeta {
+            slug,
+            status,
+            scope,
+            invariant,
+            tests: serde_json::from_str(&tests_json).unwrap_or_default(),
+            evidence: serde_json::from_str(&evidence_json).unwrap_or_default(),
+            fingerprint: hex_fingerprint(&hash),
+        };
+        out.push(BriefCandidate { note_id: id, path, title, meta, decision, overlap, is_tool, dated });
+    }
+    out.sort_by(|a, b| {
+        a.is_tool
+            .cmp(&b.is_tool)
+            .then_with(|| b.overlap.cmp(&a.overlap))
+            .then_with(|| crate::chunk::status_rank(&a.meta.status, None).cmp(&crate::chunk::status_rank(&b.meta.status, None)))
+            .then_with(|| a.meta.invariant.is_empty().cmp(&b.meta.invariant.is_empty()))
+            .then_with(|| b.dated.cmp(&a.dated))
+    });
+    out.truncate(limit);
+    Ok(out)
+}
+
+/// Individual observation parsed from a raw log line or Markdown table cell,
+/// keyed by run, stage, metric family, statistic, and unit.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Observation {
+    pub run_id: String,
+    pub stage: String,
+    pub metric: String,
+    pub stat: String,
+    pub value: String,
+    pub unit: String,
+    pub source_id: String,
+    pub conditions: String,
+    pub score: usize,
+}
+
+/// Parse one raw trial line such as
+/// `persisted 4397 ms p50 p95 p99 max 36.23 67.13 77.59 90.66`
+/// into separate per-statistic observations.
+fn parse_raw_trial_observations(
+    line: &str,
+    run_id: &str,
+    stage: &str,
+    source_id: &str,
+    doc_spec: &MeasurementSpec,
+    durations_secs: &[u64],
+) -> Vec<Observation> {
+    let toks: Vec<&str> = line.split_whitespace().collect();
+    let Some(first) = toks.first() else { return Vec::new() };
+    let Some(metric) = normalize_metric_family(first) else { return Vec::new() };
+    let Some(unit_idx) = toks.iter().position(|&t| t == "ms") else { return Vec::new() };
+    let stats: Vec<&str> = toks[unit_idx + 1..]
+        .iter()
+        .copied()
+        .take_while(|t| is_percentile_token(t) || *t == "max" || *t == "min" || *t == "avg" || *t == "mean")
+        .collect();
+    let values: Vec<&str> = toks[unit_idx + 1 + stats.len()..]
+        .iter()
+        .copied()
+        .take(stats.len())
+        .collect();
+    if stats.is_empty() || values.len() < stats.len() {
+        return Vec::new();
+    }
+    let mut cond_parts = Vec::new();
+    if !doc_spec.session_counts.is_empty() {
+        cond_parts.push(format!(
+            "sessions={}",
+            doc_spec.session_counts.iter().map(u64::to_string).collect::<Vec<_>>().join(",")
+        ));
+    }
+    if !durations_secs.is_empty() {
+        cond_parts.push(format!("duration={}s", durations_secs[0]));
+    }
+    let cond = cond_parts.join(", ");
+    stats
+        .into_iter()
+        .zip(values.into_iter())
+        .map(|(st, val)| Observation {
+            run_id: run_id.to_string(),
+            stage: stage.to_string(),
+            metric: metric.to_string(),
+            stat: st.to_string(),
+            value: val.to_string(),
+            unit: "ms".to_string(),
+            source_id: source_id.to_string(),
+            conditions: cond.clone(),
+            score: 0,
+        })
+        .collect()
+}
+
+/// Select the single best compatible `Observation` across `bench/**/*.md` and
+/// `bench/**/*.txt`. Strictly enforces metric family (`acceptance`, `persistence`,
+/// `delivery`, `receipt`), exact percentile (`p50`, `p95`, `p99`, `p99.9`),
+/// stage (`control`, `burst`, `social`, `peak`), session count, throughput rate,
+/// and duration (including `"half a minute"` -> `30s` and nominal `30.0017s` -> `30s`).
+pub fn find_bench_observation(root: &Path, query: &str) -> Option<Observation> {
+    let q_toks = workload_tokens(&normalize_duration_phrases(query));
+    if !query_wants_metric(query) {
+        return None;
+    }
+    let q_spec = parse_measurement_spec(query);
+    let bench_dir = root.join("bench");
+    if !bench_dir.is_dir() {
+        return None;
+    }
+    let mut stack = vec![bench_dir];
+    let mut best: Option<Observation> = None;
+    let mut files_checked = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if ext != "md" && ext != "txt" {
+                continue;
+            }
+            files_checked += 1;
+            if files_checked > 96 {
+                return best;
+            }
+            let Ok(content) = std::fs::read_to_string(&p) else { continue };
+            let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().into_owned();
+            // Exclude future-work / next-experiments sections from run-configuration extraction.
+            let active_md = if ext == "md" { strip_future_sections(&content) } else { content.clone() };
+            let doc_head: String = active_md.chars().take(6000).collect();
+            let doc_toks = workload_tokens(&format!("{rel} {doc_head}"));
+            let doc_spec = parse_measurement_spec(&doc_head);
+
+            if ext == "txt" {
+                let mut cur_stage = String::new();
+                let mut cur_dur: Vec<u64> = doc_spec.durations_secs.clone();
+                let mut cur_sessions: Vec<u64> = doc_spec.session_counts.clone();
+                let lines: Vec<&str> = content.lines().collect();
+                for (idx, line) in lines.iter().enumerate() {
+                    let t = line.trim();
+                    let t_low = t.to_ascii_lowercase();
+                    if let Some(first_word) = t_low.split_whitespace().next() {
+                        if matches!(first_word, "control" | "burst" | "social" | "peak") && !t_low.contains("p95") {
+                            cur_stage = first_word.to_string();
+                            cur_dur = Vec::new();
+                            cur_sessions = Vec::new();
+                        }
+                    }
+                    if t_low.starts_with("stage ") {
+                        if let Some(st) = t_low.strip_prefix("stage ").and_then(|r| r.split_whitespace().next()) {
+                            cur_stage = st.to_string();
+                            cur_dur = Vec::new();
+                            cur_sessions = Vec::new();
+                        }
+                    }
+                    let line_spec = parse_measurement_spec(t);
+                    if !line_spec.session_counts.is_empty() {
+                        cur_sessions = line_spec.session_counts;
+                    }
+                    let line_toks: Vec<&str> = t_low.split_whitespace().collect();
+                    for wi in 0..line_toks.len().saturating_sub(1) {
+                        if line_toks[wi] == "seconds" {
+                            let prev_w = if wi > 0 { line_toks[wi - 1] } else { "" };
+                            if prev_w != "drain" {
+                                if let Ok(sec_f) = line_toks[wi + 1].parse::<f64>() {
+                                    cur_dur = vec![sec_f.round() as u64];
+                                }
+                            }
+                        }
+                    }
+                    let mut block_spec = doc_spec.clone();
+                    if !cur_sessions.is_empty() {
+                        block_spec.session_counts = cur_sessions.clone();
+                    }
+                    let source_id = format!("{rel}:{}", idx + 1);
+                    for mut obs in parse_raw_trial_observations(t, &rel, &cur_stage, &source_id, &block_spec, &cur_dur) {
+                        let mut cand_spec = MeasurementSpec::default();
+                        cand_spec.percentiles.push(obs.stat.clone());
+                        cand_spec.metric_families.push(normalize_metric_family(&obs.metric).unwrap_or("persistence"));
+                        cand_spec.session_counts = block_spec.session_counts.clone();
+                        cand_spec.throughput_rates = block_spec.throughput_rates.clone();
+                        cand_spec.durations_secs = cur_dur.clone();
+                        if !satisfies_measurement_spec(&q_spec, &cand_spec) {
+                            continue;
+                        }
+                        if !q_spec.metric_families.is_empty() && !q_spec.metric_families.iter().any(|&f| f == obs.metric) {
+                            continue;
+                        }
+                        // Stage match check when query names a stage.
+                        let wants_stage: Vec<&str> = ["control", "burst", "social", "peak"]
+                            .into_iter()
+                            .filter(|s| q_toks.contains(*s))
+                            .collect();
+                        if !wants_stage.is_empty() && !wants_stage.iter().any(|s| obs.stage.contains(s)) {
+                            continue;
+                        }
+                        let mut combined = doc_toks.clone();
+                        combined.extend(workload_tokens(&obs.stage));
+                        combined.insert(obs.metric.clone());
+                        combined.insert(obs.stat.clone());
+                        let overlap = q_toks.intersection(&combined).count();
+                        obs.score = overlap * 3 + if !wants_stage.is_empty() { 10 } else { 0 };
+                        let better = best.as_ref().is_none_or(|b| (obs.score, obs.source_id.as_str()) > (b.score, b.source_id.as_str()));
+                        if better {
+                            best = Some(obs);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Markdown table: bind each table to its OWN nearest heading/prose section
+            // (and row-level Sessions/Rate columns when present) so two trial tables in
+            // one document never inherit each other's scale. Skip planning sections and
+            // their children, then resume cleanly at the next peer/higher heading.
+            let mut header_cols: Vec<String> = Vec::new();
+            let mut in_table = false;
+            let mut skip_level: Option<usize> = None;
+            let mut resumed_after_planning = false;
+            let mut section_prose = String::new();
+            let mut section_spec = MeasurementSpec::default();
+            let mut preamble_prose = String::new();
+            let mut saw_first_table = false;
+            for (idx, line) in content.lines().enumerate() {
+                let t = line.trim();
+                if let Some(level) = md_heading_level(t) {
+                    if let Some(sl) = skip_level {
+                        if level <= sl {
+                            skip_level = None;
+                            resumed_after_planning = true;
+                        } else {
+                            continue;
+                        }
+                    }
+                    if is_planning_heading(t) {
+                        skip_level = Some(level);
+                        header_cols.clear();
+                        in_table = false;
+                        section_prose.clear();
+                        section_spec = MeasurementSpec::default();
+                        continue;
+                    }
+                    header_cols.clear();
+                    in_table = false;
+                    section_prose.clear();
+                    section_prose.push_str(t);
+                    section_prose.push('\n');
+                    section_spec = parse_measurement_spec(&section_prose);
+                    continue;
+                }
+                if skip_level.is_some() {
+                    continue;
+                }
+                if t.starts_with('|') && (t.contains("p95") || t.contains("p99") || t.contains("p50")) && !t.contains("---") {
+                    header_cols = t.split('|').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect();
+                    in_table = true;
+                    saw_first_table = true;
+                    continue;
+                }
+                if !t.starts_with('|') {
+                    if in_table {
+                        // Ending a table resets section prose so the next table binds its own context.
+                        header_cols.clear();
+                        in_table = false;
+                        section_prose.clear();
+                    }
+                    section_prose.push_str(t);
+                    section_prose.push('\n');
+                    section_spec = parse_measurement_spec(&section_prose);
+                    if !saw_first_table && !resumed_after_planning {
+                        preamble_prose.push_str(t);
+                        preamble_prose.push('\n');
+                    }
+                    continue;
+                }
+                if !(t.starts_with('|') && !t.contains("---") && t.chars().any(|c| c.is_ascii_digit()) && !header_cols.is_empty()) {
+                    continue;
+                }
+                let cells: Vec<&str> = t.split('|').map(str::trim).filter(|c| !c.is_empty()).collect();
+                if cells.len() != header_cols.len() {
+                    continue;
+                }
+                let stage = cells[0].to_ascii_lowercase();
+                let mut rate_cols = Vec::new();
+                let mut session_cols = Vec::new();
+                for (h, v) in header_cols.iter().zip(cells.iter()) {
+                    let hl = h.to_ascii_lowercase();
+                    if hl.contains("msg/s") || hl.contains("req/s") || hl.contains("rps") || hl.contains("achieved") || hl.contains("rate") {
+                        if let Some(num) = parse_scaled_number(v) {
+                            rate_cols.push(num);
+                        }
+                    } else if hl.contains("session") || hl.contains("concurren") || hl.contains("connected") {
+                        if let Some(num) = parse_scaled_number(v) {
+                            session_cols.push(num);
+                        }
+                    }
+                }
+                // After resuming past a planning section, never inherit earlier trials' preamble context.
+                let preamble_spec = if resumed_after_planning {
+                    MeasurementSpec::default()
+                } else {
+                    parse_measurement_spec(&preamble_prose)
+                };
+                let eff_sessions = if !session_cols.is_empty() {
+                    session_cols
+                } else if !rate_cols.is_empty() {
+                    Vec::new()
+                } else if !section_spec.session_counts.is_empty() {
+                    section_spec.session_counts.clone()
+                } else {
+                    preamble_spec.session_counts.clone()
+                };
+                let eff_durs = if !section_spec.durations_secs.is_empty() {
+                    section_spec.durations_secs.clone()
+                } else {
+                    preamble_spec.durations_secs.clone()
+                };
+                let sessions = eff_sessions;
+                let rates = if !rate_cols.is_empty() { rate_cols } else if !section_spec.throughput_rates.is_empty() { section_spec.throughput_rates.clone() } else { preamble_spec.throughput_rates.clone() };
+                let mut cond_parts = Vec::new();
+                if !sessions.is_empty() {
+                    cond_parts.push(format!("sessions={}", sessions.iter().map(u64::to_string).collect::<Vec<_>>().join(",")));
+                }
+                if !eff_durs.is_empty() {
+                    cond_parts.push(format!("duration={}s", eff_durs[0]));
+                }
+                let cond = cond_parts.join(", ");
+                let source_id = format!("{rel}:{}", idx + 1);
+                for (h, v) in header_cols.iter().zip(cells.iter()) {
+                    let Some(metric) = normalize_metric_family(h) else { continue };
+                    let h_low = h.to_ascii_lowercase();
+                    let stat = h_low
+                        .split(|c: char| !c.is_alphanumeric() && c != '.')
+                        .find(|tok| is_percentile_token(tok))
+                        .unwrap_or("")
+                        .to_string();
+                    if stat.is_empty() {
+                        continue;
+                    }
+                    // Reject slash-packed multi-percentile cells (`36 / 169 / 262 ms`) for single-observation selection.
+                    if v.contains('/') {
+                        continue;
+                    }
+                    let mut cand_spec = MeasurementSpec::default();
+                    cand_spec.percentiles.push(stat.clone());
+                    cand_spec.metric_families.push(metric);
+                    cand_spec.session_counts = sessions.clone();
+                    cand_spec.throughput_rates = rates.clone();
+                    cand_spec.durations_secs = eff_durs.clone();
+                    if !satisfies_measurement_spec(&q_spec, &cand_spec) {
+                        continue;
+                    }
+                    if !q_spec.metric_families.is_empty() && !q_spec.metric_families.iter().any(|&f| f == metric) {
+                        continue;
+                    }
+                    let wants_stage: Vec<&str> = ["control", "burst", "social", "peak"]
+                        .into_iter()
+                        .filter(|s| q_toks.contains(*s))
+                        .collect();
+                    if !wants_stage.is_empty() && !wants_stage.iter().any(|s| stage.contains(s)) {
+                        continue;
+                    }
+                    let mut combined = doc_toks.clone();
+                    combined.extend(workload_tokens(&stage));
+                    combined.insert(metric.to_string());
+                    combined.insert(stat.clone());
+                    let overlap = q_toks.intersection(&combined).count();
+                    let score = overlap * 3 + if !wants_stage.is_empty() { 10 } else { 0 };
+                    let obs = Observation {
+                        run_id: rel.clone(),
+                        stage: stage.clone(),
+                        metric: metric.to_string(),
+                        stat,
+                        value: v.trim_end_matches(" ms").to_string(),
+                        unit: "ms".to_string(),
+                        source_id: source_id.clone(),
+                        conditions: cond.clone(),
+                        score,
+                    };
+                    let better = best.as_ref().is_none_or(|b| (obs.score, obs.source_id.as_str()) > (b.score, b.source_id.as_str()));
+                    if better {
+                        best = Some(obs);
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Search `bench/**/*.md` and `bench/**/*.txt` reports directly when a
+/// metric/percentile query has no matching journal `Measured` bullet.
+/// Strictly enforces percentile, session/user count, and throughput-rate checks
+/// against the enclosing document's workload description.
+pub fn find_bench_report_measurement(root: &Path, query: &str) -> Option<ComparableMeasurement> {
+    let q_toks = workload_tokens(query);
+    if !query_wants_metric(query) {
+        return None;
+    }
+    let q_spec = parse_measurement_spec(query);
+    let bench_dir = root.join("bench");
+    if !bench_dir.is_dir() {
+        return None;
+    }
+    let mut stack = vec![bench_dir];
+    let mut best: Option<ComparableMeasurement> = None;
+    let mut files_checked = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|e| e == "md" || e == "txt") {
+                files_checked += 1;
+                if files_checked > 96 {
+                    return best;
+                }
+                let Ok(content) = std::fs::read_to_string(&p) else { continue };
+                let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().into_owned();
+                let doc_head: String = content.chars().take(1800).collect();
+                let doc_toks = workload_tokens(&format!("{rel} {doc_head}"));
+                let doc_spec = parse_measurement_spec(&doc_head);
+                let is_txt = p.extension().is_some_and(|e| e == "txt");
+                if is_txt {
+                    // Raw trial output format: track enclosing stage header (e.g. `=== peak ===` or `stage peak`).
+                    let mut cur_stage = String::new();
+                    for (idx, line) in content.lines().enumerate() {
+                        let t = line.trim();
+                        let t_low = t.to_ascii_lowercase();
+                        if t_low.contains("control") || t_low.contains("burst") || t_low.contains("social") || t_low.contains("peak") {
+                            if !t_low.contains("p50") && !t_low.contains("p95") && !t_low.contains("p99") {
+                                cur_stage = t.to_string();
+                            }
+                        }
+                        if t_low.contains("persisted") && t_low.contains("p99") && t_low.contains("ms") {
+                            let mut cand_spec = parse_measurement_spec(t);
+                            if cand_spec.session_counts.is_empty() {
+                                cand_spec.session_counts = doc_spec.session_counts.clone();
+                            }
+                            if cand_spec.throughput_rates.is_empty() {
+                                cand_spec.throughput_rates = doc_spec.throughput_rates.clone();
+                            }
+                            if cand_spec.durations_secs.is_empty() {
+                                cand_spec.durations_secs = doc_spec.durations_secs.clone();
+                            }
+                            // Check for raw `sent N seconds 30.00` nearby if duration wasn't in header.
+                            if cand_spec.durations_secs.is_empty() {
+                                for back in content.lines().skip(idx.saturating_sub(8)).take(9) {
+                                    let bl = back.to_ascii_lowercase();
+                                    if let Some(pos) = bl.find("seconds ") {
+                                        let num_s: String = bl[pos + 8..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+                                        if let Ok(sec_f) = num_s.parse::<f64>() {
+                                            cand_spec.durations_secs.push(sec_f.round() as u64);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if !satisfies_measurement_spec(&q_spec, &cand_spec) {
+                                continue;
+                            }
+                            let stage_toks = workload_tokens(&cur_stage);
+                            let stage_bonus = q_toks.intersection(&stage_toks).count() * 6;
+                            let mut combined = doc_toks.clone();
+                            combined.extend(stage_toks);
+                            combined.extend(workload_tokens(t));
+                            let mut matched: Vec<String> = q_toks.intersection(&combined).cloned().collect();
+                            matched.sort();
+                            let score = matched.len() * 2 + stage_bonus;
+                            let text = if cur_stage.is_empty() {
+                                t.to_string()
+                            } else {
+                                format!("{cur_stage} | {t}")
+                            };
+                            if best.as_ref().is_none_or(|b| (score, rel.as_str()) > (b.score, b.path.as_str())) {
+                                best = Some(ComparableMeasurement {
+                                    source_id: format!("{rel}:{}", idx + 1),
+                                    path: rel.clone(),
+                                    text: trim_complete_fact(&text, 240),
+                                    score,
+                                    comparable_terms: matched,
+                                    dated: 0,
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let mut header_cols: Vec<String> = Vec::new();
+                for (idx, line) in content.lines().enumerate() {
+                    let t = line.trim();
+                    if t.starts_with('|') && (t.contains("p95") || t.contains("p99") || t.contains("p50")) && !t.contains("---") {
+                        header_cols = t.split('|').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect();
+                        continue;
+                    }
+                    if t.starts_with('|') && !t.contains("---") && t.chars().any(|c| c.is_ascii_digit()) && !header_cols.is_empty() {
+                        let cells: Vec<&str> = t.split('|').map(str::trim).filter(|c| !c.is_empty()).collect();
+                        if cells.len() == header_cols.len() {
+                            let row_text = header_cols
+                                .iter()
+                                .zip(cells.iter())
+                                .map(|(h, v)| format!("{h}: {v}"))
+                                .collect::<Vec<_>>()
+                                .join(" | ");
+                            // Build candidate spec from header context + non-copy table cells so
+                            // `Copies: 4,397` is never misread as a session count and
+                            // `Target msg/s: 10,000` is classified as a throughput rate, not sessions!
+                            let mut rate_cols = Vec::new();
+                            let non_copy_text: String = header_cols
+                                .iter()
+                                .zip(cells.iter())
+                                .filter(|(h, _)| {
+                                    let hl = h.to_ascii_lowercase();
+                                    !hl.contains("copies") && !hl.contains("busiest") && !hl.contains("rss") && !hl.contains("cpu")
+                                })
+                                .filter_map(|(h, v)| {
+                                    let hl = h.to_ascii_lowercase();
+                                    if hl.contains("msg/s") || hl.contains("req/s") || hl.contains("rps") || hl.contains("achieved") || hl.contains("rate") {
+                                        if let Some(num) = parse_scaled_number(v) {
+                                            rate_cols.push(num);
+                                        }
+                                        None
+                                    } else {
+                                        Some(format!("{h}: {v}"))
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" | ");
+                            let mut cand_spec = parse_measurement_spec(&non_copy_text);
+                            cand_spec.throughput_rates.extend(rate_cols);
+                            if cand_spec.session_counts.is_empty() && cand_spec.throughput_rates.is_empty() {
+                                cand_spec.session_counts = doc_spec.session_counts.clone();
+                            }
+                            if cand_spec.throughput_rates.is_empty() {
+                                cand_spec.throughput_rates = doc_spec.throughput_rates.clone();
+                            }
+                            if cand_spec.durations_secs.is_empty() {
+                                cand_spec.durations_secs = doc_spec.durations_secs.clone();
+                            }
+                            if !satisfies_measurement_spec(&q_spec, &cand_spec) {
+                                continue;
+                            }
+                            let mut combined = doc_toks.clone();
+                            combined.extend(workload_tokens(&row_text));
+                            let mut matched: Vec<String> = q_toks.intersection(&combined).cloned().collect();
+                            if !matched.iter().any(|m| is_percentile_token(m) || matches!(m.as_str(), "ms" | "latency")) {
+                                continue;
+                            }
+                            // If query asks for a named workload stage (`peak`/`social`/`burst`)
+                            // AND a throughput rate, require the stage itself to match (so fixed-rate
+                            // README rows never answer a `peak human chat` query).
+                            if !q_spec.throughput_rates.is_empty() && (q_toks.contains("peak") || q_toks.contains("social") || q_toks.contains("burst")) {
+                                let stage_low = cells[0].to_ascii_lowercase();
+                                let wants_stage = ["peak", "social", "burst"].into_iter().filter(|s| q_toks.contains(*s)).collect::<Vec<_>>();
+                                if !wants_stage.iter().any(|s| stage_low.contains(s)) {
+                                    continue;
+                                }
+                            }
+                            matched.sort();
+                            let row_toks = workload_tokens(cells[0]);
+                            let stage_bonus = q_toks.intersection(&row_toks).count() * 6;
+                            let score = matched.len() * 2 + stage_bonus;
+                            let better = best.as_ref().is_none_or(|b| (score, rel.as_str()) > (b.score, b.path.as_str()));
+                            if better {
+                                best = Some(ComparableMeasurement {
+                                    source_id: format!("{rel}:{}", idx + 1),
+                                    path: rel.clone(),
+                                    text: trim_complete_fact(&row_text, 240),
+                                    score,
+                                    comparable_terms: matched,
+                                    dated: 0,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Resolve a note by exact path, frontmatter slug (`id:`), file stem, or unique
+/// path suffix (`show <source-id>`).
+pub fn find_note_by_source(conn: &Connection, project_id: i64, source: &str) -> Result<Option<(i64, String, String, String)>> {
+    let q = source.trim();
+    if q.is_empty() {
+        return Ok(None);
+    }
+    let with_md = if q.ends_with(".md") { q.to_string() } else { format!("{q}.md") };
+    let row = conn
+        .query_row(
+            "SELECT id, path, title, content FROM notes
+             WHERE project_id = ?1 AND deleted_at IS NULL
+               AND (path = ?2 OR note_slug = ?2 OR path LIKE '%/' || ?3)
+             ORDER BY (path = ?2) DESC, (note_slug = ?2) DESC, saved_at DESC
+             LIMIT 1",
+            params![project_id, q, with_md],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    Ok(row)
+}
+
 /// A note's section bodies by canonical name, in note order, joined by a
 /// blank line; `None` when the note has no such section.
 pub fn section_body(conn: &Connection, note_id: i64, name: &str) -> Result<Option<String>> {
@@ -1358,15 +2900,17 @@ pub fn lint(content: &str) -> Vec<String> {
             out.push(format!("title names a task ({}); the title is embedded with every chunk, so state the decision (\"Choose int8 over q4\")", task_words.join(", ")));
         }
     }
-    if get("Context").is_none() {
-        out.push("no `## Context` section; the next reader will not know why this task existed".into());
-    }
+    // Self-contained `## Decision` notes pass quietly without requiring `## Context`.
     if !content.contains('`') {
         out.push("no backticked file or symbol; name them (`src/store.rs`, `embed_missing`) so `links` can find this note".into());
     }
     let has_number = content.contains(" ms") || content.contains(" MB") || content.contains('%');
     if get("Measured").is_none() && has_number {
         out.push("numbers in the text but no `## Measured` section; put them there so a numeric question finds them".into());
+    } else if let Some(measured) = get("Measured") {
+        if crate::validate::measured_missing_units(measured) {
+            out.push("`## Measured` has numbers without units or workload context; state units/denominator and what was measured".into());
+        }
     }
     for (name, line, _) in &secs {
         if canonical_section(name).is_none() {

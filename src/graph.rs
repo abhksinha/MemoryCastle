@@ -246,7 +246,19 @@ pub fn store_links(tx: &Connection, note_id: i64, project_id: i64, note_path: &s
         };
         stmt.execute(params![note_id, project_id, *k as i64, target])?;
     }
-    Ok(links.len())
+    // Also index structured YAML frontmatter `symbols:` so qualified lookups
+    // (`links MsgLedger::ensure_registered --compact`) and `impact` always
+    // surface the note's invariant and regression tests.
+    let fm = crate::chunk::frontmatter(content);
+    let mut extra = 0usize;
+    for sym in &fm.symbols {
+        let sym = sym.trim();
+        if !sym.is_empty() {
+            stmt.execute(params![note_id, project_id, Kind::Symbol as i64, sym])?;
+            extra += 1;
+        }
+    }
+    Ok(links.len() + extra)
 }
 
 /// A primitive type name (`u8`, `f32`, `bool`). A note writing `u8` means the
@@ -364,22 +376,29 @@ pub struct NoteRef {
     pub author: String,
     /// The name the note used for the target (`StatusLayers.kt` or a full path).
     pub via: String,
+    /// Lifecycle status (`verified`, `implemented`, `accepted`, `proposed`, `rejected`, `abandoned`, `superseded`, or empty).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status: String,
 }
 
-/// Notes linked to `target` of `kind`, live ones first (newest first), then
-/// superseded ones. Exact target first; if nothing matches, a path suffix
-/// match (`store.rs` finds `src/store.rs`).
+/// Lifecycle SQL sort expression: verified/implemented first, active/legacy
+/// next, then proposed, rejected, abandoned, superseded.
+const STATUS_ORDER_SQL: &str = "CASE lower(n.status) WHEN 'verified' THEN 0 WHEN 'implemented' THEN 1 WHEN 'accepted' THEN 2 WHEN '' THEN 2 WHEN 'proposed' THEN 3 WHEN 'rejected' THEN 4 WHEN 'abandoned' THEN 5 WHEN 'superseded' THEN 6 ELSE 2 END";
+
+/// Notes linked to `target` of `kind`, live ones first (by lifecycle rank,
+/// then newest first as a tie-breaker), then superseded ones. Exact target
+/// first; if nothing matches, a path suffix match (`store.rs` finds `src/store.rs`).
 pub fn notes_for(conn: &Connection, project_id: i64, kind: Kind, target: &str) -> Result<Vec<NoteRef>> {
     let sql = |cmp: &str| {
         format!(
-            "SELECT n.id, n.path, n.title, n.saved_at, n.superseded_by, n.source, l.target, n.dated FROM links l
+            "SELECT n.id, n.path, n.title, n.saved_at, n.superseded_by, n.source, l.target, n.dated, n.status FROM links l
              JOIN notes n ON n.id = l.note_id
              WHERE l.project_id = ?1 AND l.kind = ?2 AND {cmp} AND n.deleted_at IS NULL
-             ORDER BY (n.superseded_by IS NOT NULL), n.saved_at DESC"
+             ORDER BY (n.superseded_by IS NOT NULL), {STATUS_ORDER_SQL}, n.saved_at DESC"
         )
     };
     let map = |r: &rusqlite::Row| {
-        Ok(NoteRef { id: r.get(0)?, path: r.get(1)?, title: r.get(2)?, saved_at: r.get(3)?, dated: r.get(7)?, superseded_by: r.get(4)?, author: r.get(5)?, via: r.get(6)? })
+        Ok(NoteRef { id: r.get(0)?, path: r.get(1)?, title: r.get(2)?, saved_at: r.get(3)?, dated: r.get(7)?, superseded_by: r.get(4)?, author: r.get(5)?, via: r.get(6)?, status: r.get(8)? })
     };
     if kind == Kind::Note {
         let mut stmt = conn.prepare(&sql("l.target = ?3"))?;
@@ -411,13 +430,13 @@ pub fn notes_for(conn: &Connection, project_id: i64, kind: Kind, target: &str) -
         let mut files = conn.prepare_cached("SELECT target FROM links WHERE note_id = ?1 AND kind = ?2")?;
         if !defs.is_empty() {
             let mut stmt = conn.prepare_cached(
-                "SELECT id, path, title, saved_at, superseded_by, source, dated FROM notes
+                "SELECT id, path, title, saved_at, superseded_by, source, dated, status FROM notes
                  WHERE project_id = ?1 AND deleted_at IS NULL
                    AND (instr(content, '`' || ?2 || '`') > 0 OR instr(content, '`\\' || ?2 || '`') > 0)
-                 ORDER BY (superseded_by IS NOT NULL), saved_at DESC",
+                 ORDER BY (superseded_by IS NOT NULL), CASE lower(status) WHEN 'verified' THEN 0 WHEN 'implemented' THEN 1 WHEN 'accepted' THEN 2 WHEN '' THEN 2 WHEN 'proposed' THEN 3 WHEN 'rejected' THEN 4 WHEN 'abandoned' THEN 5 WHEN 'superseded' THEN 6 ELSE 2 END, saved_at DESC",
             )?;
             let named = stmt.query_map(params![project_id, short], |r| {
-                Ok(NoteRef { id: r.get(0)?, path: r.get(1)?, title: r.get(2)?, saved_at: r.get(3)?, dated: r.get(6)?, superseded_by: r.get(4)?, author: r.get(5)?, via: short.to_string() })
+                Ok(NoteRef { id: r.get(0)?, path: r.get(1)?, title: r.get(2)?, saved_at: r.get(3)?, dated: r.get(6)?, superseded_by: r.get(4)?, author: r.get(5)?, via: short.to_string(), status: r.get(7)? })
             })?;
             for r in named {
                 let r = r?;
@@ -495,7 +514,7 @@ pub fn with_successors(conn: &Connection, project_id: i64, notes: Vec<NoteRef>) 
         return Ok(notes);
     }
     let mut stmt = conn.prepare_cached(
-        "SELECT id, path, title, saved_at, superseded_by, source, dated FROM notes
+        "SELECT id, path, title, saved_at, superseded_by, source, dated, status FROM notes
          WHERE project_id = ?1 AND path = ?2 AND deleted_at IS NULL",
     )?;
     let mut added: Vec<NoteRef> = Vec::new();
@@ -507,7 +526,7 @@ pub fn with_successors(conn: &Connection, project_id: i64, notes: Vec<NoteRef>) 
             let name = old.path.rsplit('/').next().unwrap_or(&old.path).to_string();
             let row = stmt
                 .query_row(params![project_id, p], |r| {
-                    Ok(NoteRef { id: r.get(0)?, path: r.get(1)?, title: r.get(2)?, saved_at: r.get(3)?, dated: r.get(6)?, superseded_by: r.get(4)?, author: r.get(5)?, via: format!("replaces {name}") })
+                    Ok(NoteRef { id: r.get(0)?, path: r.get(1)?, title: r.get(2)?, saved_at: r.get(3)?, dated: r.get(6)?, superseded_by: r.get(4)?, author: r.get(5)?, via: format!("replaces {name}"), status: r.get(7)? })
                 })
                 .optional()?;
             match row {
@@ -558,11 +577,11 @@ pub fn history(conn: &Connection, project_id: i64, path: &str) -> Result<Vec<Not
     let one = |p: &str| -> Result<Option<(NoteRef, Option<String>)>> {
         Ok(conn
             .query_row(
-                "SELECT id, path, title, saved_at, superseded_by, source, supersedes FROM notes WHERE project_id = ?1 AND path = ?2 AND deleted_at IS NULL",
+                "SELECT id, path, title, saved_at, superseded_by, source, supersedes, status FROM notes WHERE project_id = ?1 AND path = ?2 AND deleted_at IS NULL",
                 params![project_id, p],
                 |r| {
                     Ok((
-                        NoteRef { id: r.get(0)?, path: r.get(1)?, title: r.get(2)?, saved_at: r.get(3)?, dated: None, superseded_by: r.get(4)?, author: r.get(5)?, via: String::new() },
+                        NoteRef { id: r.get(0)?, path: r.get(1)?, title: r.get(2)?, saved_at: r.get(3)?, dated: None, superseded_by: r.get(4)?, author: r.get(5)?, via: String::new(), status: r.get(7)? },
                         r.get::<_, Option<String>>(6)?,
                     ))
                 },
@@ -822,6 +841,18 @@ pub struct Graph {
 /// Builds the project graph from `links`. Index-based: nodes in one array,
 /// edges as `(u32, u32)`, communities by union-find over all edges.
 pub fn build(conn: &Connection, project_id: i64, root: Option<&Path>) -> Result<Graph> {
+    build_with_options(conn, project_id, root, true, false)
+}
+
+/// Build the interlinkage graph with explicit control over high-volume
+/// `mentions` edges (70%+ of large exports) and typed `calls` edges.
+pub fn build_with_options(
+    conn: &Connection,
+    project_id: i64,
+    root: Option<&Path>,
+    include_mentions: bool,
+    include_calls: bool,
+) -> Result<Graph> {
     let mut g = Graph { root: root.map(|r| r.to_string_lossy().into_owned()).unwrap_or_default(), ..Graph::default() };
     let mut index: HashMap<(u8, String), u32> = HashMap::new();
     let mut stmt = conn.prepare(
@@ -985,8 +1016,10 @@ pub fn build(conn: &Connection, project_id: i64, root: Option<&Path>) -> Result<
             g.nodes.push(Node { id: nid, kind: "file", label: path.clone(), key: path.clone(), date: 0, superseded: false, author: String::new(), community: 0, degree: 0, summary: String::new(), sections: 0, exists: true, loc: path, code: true });
         }
         let file_node = |index: &HashMap<(u8, String), u32>, path: &str| index.get(&(Kind::File as u8, path.to_string())).copied();
-        // Definitions: one node per (name, file). Note symbols with that name merge in.
+        // Definitions: one node per (name, file), plus exact (path, name, line)
+        // lookup for owner- and language-resolved `calls` edges.
         let mut def_nodes: HashMap<(String, String), u32> = HashMap::new();
+        let mut def_nodes_loc: HashMap<(String, String, u32), u32> = HashMap::new();
         let mut stmt = conn.prepare("SELECT path, name, kind, line, end_line FROM code_defs WHERE project_id = ?1 ORDER BY path, line")?;
         for row in stmt.query_map([project_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)))? {
             let (path, name, kind, line, end) = row?;
@@ -1013,6 +1046,7 @@ pub fn build(conn: &Connection, project_id: i64, root: Option<&Path>) -> Result<
                     nid
                 }
             };
+            def_nodes_loc.insert((path.clone(), name.clone(), line as u32), nid);
             def_nodes.insert((name, path), nid);
             if !g.edges.iter().any(|e| e.src == nid && e.dst == f && e.kind == "in") {
                 g.nodes[nid as usize].degree += 1;
@@ -1031,19 +1065,36 @@ pub fn build(conn: &Connection, project_id: i64, root: Option<&Path>) -> Result<
         }
         // Mentions: file -> definition node(s) of that name. A name defined in
         // several files links to each; the viewer hides this layer by default.
+        // Skipped when `--no-mentions` is passed for compact, navigation-focused exports.
         let mut by_name: HashMap<&str, Vec<u32>> = HashMap::new();
         for ((name, _), &nid) in &def_nodes {
             by_name.entry(name.as_str()).or_default().push(nid);
         }
-        let mut stmt = conn.prepare("SELECT src, name FROM code_mentions WHERE project_id = ?1")?;
-        for row in stmt.query_map([project_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-            let (src, name) = row?;
-            let Some(a) = file_node(&index, &src) else { continue };
-            if let Some(targets) = by_name.get(name.as_str()) {
-                for &b in targets.iter().take(4) {
+        if include_mentions {
+            let mut stmt = conn.prepare("SELECT src, name FROM code_mentions WHERE project_id = ?1")?;
+            for row in stmt.query_map([project_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                let (src, name) = row?;
+                let Some(a) = file_node(&index, &src) else { continue };
+                if let Some(targets) = by_name.get(name.as_str()) {
+                    for &b in targets.iter().take(4) {
+                        g.nodes[a as usize].degree += 1;
+                        g.nodes[b as usize].degree += 1;
+                        g.edges.push(Edge { src: a, dst: b, kind: "mentions" });
+                    }
+                }
+            }
+        }
+        if include_calls {
+            // Reuse the exact owner-, receiver-, and language-family resolver
+            // used by `trace_path`. Never guess `targets.first()`, and never
+            // emit cross-language or field-target call edges.
+            for (src, caller, caller_line, dst, callee, callee_line) in crate::code::resolve_call_edges_map_at(conn, project_id, root)? {
+                let Some(&a) = def_nodes_loc.get(&(src.clone(), caller.clone(), caller_line)).or_else(|| def_nodes.get(&(caller, src))) else { continue };
+                let Some(&b) = def_nodes_loc.get(&(dst.clone(), callee.clone(), callee_line)).or_else(|| def_nodes.get(&(callee, dst))) else { continue };
+                if a != b {
                     g.nodes[a as usize].degree += 1;
                     g.nodes[b as usize].degree += 1;
-                    g.edges.push(Edge { src: a, dst: b, kind: "mentions" });
+                    g.edges.push(Edge { src: a, dst: b, kind: "calls" });
                 }
             }
         }
@@ -1221,11 +1272,59 @@ pub fn write(g: &Graph, dir: &Path, full: bool) -> Result<usize> {
         view = navigation_view(g);
         &view
     };
-    let html = HTML.replace("/*DATA*/", &serde_json::to_string(for_html)?);
+    // Compute the weighted directed quotient graph from the FULL eligible graph
+    // BEFORE reducing detail for HTML, so collapsed overview preserves 100% of
+    // eligible cross-community connections (fixing hub-filter pair loss).
+    let node_comms: Vec<u32> = g.nodes.iter().map(|n| n.community).collect();
+    let multi_edges: Vec<crate::graph_math::MultiEdge> = g
+        .edges
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let evidence = if e.kind == "mentions" { "mention" } else if e.kind == "imports" { "import" } else if e.kind == "in" { "containment" } else { "syntax_derived" };
+            crate::graph_math::MultiEdge {
+                id: i as u64,
+                src: e.src,
+                dst: e.dst,
+                kind: e.kind.to_string(),
+                evidence: evidence.to_string(),
+                span: g.nodes.get(e.src as usize).map(|n| n.loc.clone()).unwrap_or_default(),
+                weight: crate::graph_math::Projection::Discovery.prior_weight(e.kind, evidence),
+                confidence: 1.0,
+            }
+        })
+        .collect();
+    let quotient = crate::graph_math::build_quotient(&node_comms, &multi_edges, crate::graph_math::Projection::Discovery);
+    let node_degs: Vec<usize> = g.nodes.iter().map(|n| n.degree as usize).collect();
+    let (all_pairs, hub_kept) = crate::graph_math::hub_filter_coverage(&node_comms, &node_degs, &multi_edges, crate::graph_math::Projection::Discovery);
+
+    let total_calls = g.edges.iter().filter(|e| e.kind == "calls").count();
+    let mut data_val = serde_json::to_value(for_html)?;
+    if let Some(m) = data_val.as_object_mut() {
+        // Attach the exact projection prior weight to every embedded edge so
+        // `graph.html`'s disjoint residual partition conserves both counts AND
+        // weights identically with `quotient.json` across every expansion state.
+        if let Some(edges_arr) = m.get_mut("edges").and_then(|v| v.as_array_mut()) {
+            for edge_val in edges_arr.iter_mut() {
+                if let Some(obj) = edge_val.as_object_mut() {
+                    let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                    let evidence = if kind == "mentions" { "mention" } else if kind == "imports" { "import" } else if kind == "in" { "containment" } else { "syntax_derived" };
+                    let w = crate::graph_math::Projection::Discovery.prior_weight(kind, evidence);
+                    obj.insert("weight".into(), serde_json::json!(w));
+                }
+            }
+        }
+        m.insert("total_calls".into(), serde_json::json!(total_calls));
+        m.insert("quotient".into(), serde_json::to_value(&quotient)?);
+        m.insert("hub_baseline".into(), serde_json::json!({"all_unordered_pairs": all_pairs, "hub_kept_pairs": hub_kept}));
+    }
+    let quotient_json = serde_json::to_string_pretty(&quotient)?;
+    let html = HTML.replace("/*DATA*/", &serde_json::to_string(&data_val)?);
     std::fs::write(dir.join("nodes.tsv"), &nodes)?;
     std::fs::write(dir.join("edges.tsv"), &edges)?;
+    std::fs::write(dir.join("quotient.json"), &quotient_json)?;
     std::fs::write(dir.join("graph.html"), &html)?;
-    Ok(nodes.len() + edges.len() + html.len())
+    Ok(nodes.len() + edges.len() + quotient_json.len() + html.len())
 }
 
 /// One self-contained page: inline data, canvas force layout, no network.
